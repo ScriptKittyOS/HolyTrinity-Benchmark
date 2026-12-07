@@ -1,14 +1,17 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Sudo Apt Holdings LLC (Script Kitty OS & Labs)
-"""verify_receipt.py — check a Trinity authority receipt's Ed25519 signature.
+"""verify_receipt.py — check a Trinity authority receipt's Ed25519 signature, or a record of version 1's signatures.
 
     python3 verify_receipt.py --receipt RECEIPT.json --registry REGISTRY.json [--allow-classical-only] [--at TIME]
+        [--pq-required-from TIME]
         [--checkpoint NOTE --inclusion-proof PROOF.json --witness-policy POLICY
          [--held-size N --held-root ROOT | --held-state FILE [--write-held-state]]
          [--consistency-proof PROOF.json] [--key-transition RECORD.json [--held-to-transition-proof PROOF.json]]]
+    python3 verify_receipt.py --receipt RECORD.json --registry KEYS.json --floor nss|commercial [--at TIME]
 
-Python standard library only. No pip installs, no network. Tested with Python 3.11 and 3.12.
+Python standard library only, and one pinned file beside it (vendor/mldsa.py, read only to check an ML-DSA-87
+signature: THE RULE THIS FILE BOUNDS, below). No pip installs, no network. Tested with Python 3.11 and 3.12.
 
 This is the SECOND, INDEPENDENT implementation. verify_receipt.exs is the reference. Two
 implementations exist so an examiner who distrusts one can run the other, and so neither can drift
@@ -44,13 +47,21 @@ key (01 00 .. 00) verifies R = [S]B for every message, so a signature under it p
 VERDICTS.md states the rule and its verdict. Scalar multiplication is in extended coordinates
 (RFC 8032 section 5.1.4), with one inversion at the end.
 
-THE RULE THIS FILE BOUNDS — the verifier-primitive rule (stated 2026-09-20). Nothing a
-stranger is asked to check may
+THE RULE THIS FILE BOUNDS — the verifier-primitive rule (stated 2026-09-20; two exceptions added
+2026-12-03, and no others). Nothing a stranger is asked to check may
 require a primitive this file cannot compute from the standard library: SHA-2/SHA-3/SHAKE, the
-hand-written Ed25519 above, hash-based signatures. ML-DSA, BLS, pairing-based proofs, X.509 and
-ECDSA are OUT — a construction that "gives the verifier X" adds a verification domain to a file
-whose one stated exception is Ed25519. The import list below is the whole of what this file may
-reach, and the cross-check test pins it exactly.
+hand-written Ed25519 above, hash-based signatures. The two exceptions, both for the signatures of a
+record of version 1 (RECORD VERSION 1, below): (1) ML-DSA-87 of FIPS 204, the pure form with the empty
+context, checked by the pure-Python verifier vendor/mldsa.py beside this file, loaded by its path and
+refused unless its bytes hash to MLDSA_SHA256 (it is the file the offline verifier kit ships and pins
+the same way); (2) ECDSA over P-384 with SHA-384 (FIPS 186-5 section 6.4.2), VERIFY ONLY, written out
+in this file as Ed25519 is, held to published vectors and to Erlang/OTP's :crypto by the source tree's tests
+(not shipped with every copy of this file).
+BLS, pairing-based proofs, X.509 and COSE/CBOR stay OUT — a construction that "gives the verifier X"
+adds a verification domain to a file whose stated exceptions are these three. The import list below is
+the whole of what this file may reach (the vendored file's own imports are of the standard library
+too), and the cross-check test pins it exactly. A record of version 0 needs neither exception: it is
+judged as before, and the vendored file is read only when an ML-DSA-87 signature is checked.
 
 VERDICT CODES. Every exit-1 and exit-5 message this file writes ends with a line
 `verdict_code: <code>`, the same code verify_receipt.exs and the issuing system name for that
@@ -73,9 +84,10 @@ valid_from that is an instant and a valid_to that is null or an instant. A regis
 fails it is refused as a whole (key_file_malformed, exit 5): no entry is ever dropped in silence, so a
 compromised entry written in a form this file does not read never leaves its key's standing.
 
-POST-QUANTUM BY POLICY AND A STRIPPED CO-SIGNATURE. This file checks no ML-DSA-87 signature. When the
+POST-QUANTUM BY POLICY AND A STRIPPED CO-SIGNATURE. For a record of version 0 signed before the cutover
+instant (THE CUTOVER INSTANT, below), this file checks no ML-DSA-87 signature. When the
 registry holds an entry whose algorithm is mldsa87, a post-quantum signature over the receipt is expected,
-and this file cannot establish one: it answers pq_missing (exit 5) unless --allow-classical-only is given.
+and this file does not establish one: it answers pq_missing (exit 5) unless --allow-classical-only is given.
 A receipt whose signed metadata.cosign.status is "signed" and that carries no co-signature was stripped
 (cosignature_stripped, exit 5), whatever flag is given: a member "cosignature" that is not an object whose
 signature, key_id, signed_payload and receipt_hash are text (null, empty, of another type) is none. No flag
@@ -86,9 +98,39 @@ refusal (every check before it held). THE KEY FILE FORM:
 every object in the registry's entries names its algorithm exactly ed25519 or mldsa87, else the registry
 is not read (exit 2, key_algorithm_unknown), so a misspelt algorithm never switches the expectation off.
 
+THE CUTOVER INSTANT. --pq-required-from TIME (one instant, YYYY-MM-DDTHH:MM:SSZ) is the relying party's
+instant from which a record of version 0 must carry a verified ML-DSA-87 signature: a receipt whose signed
+occurred_at is at or after it is refused (pq_missing, exit 5) unless its co-signature verifies here (a member
+cosignature over the same signed_payload and receipt_hash, the signed metadata.cosign naming its key_id with the
+status "signed", the registry naming that key_id once as an mldsa87 entry whose standing lets it sign at
+occurred_at, and the ML-DSA-87 signature valid), and --allow-classical-only does not lift that refusal. Before
+the instant, and with no instant given, a record of version 0 is judged exactly as before. PQ_REQUIRED_FROM_DEFAULT
+is the instant taken when none is given: None. No cutover instant is built in; a relying party gives one with
+--pq-required-from.
+
+RECORD VERSION 1. A receipt with a member signatures is a record of version 1 (the record format
+specification, sections 3.5 and 7.5): {signed_payload, receipt_hash, signatures}, receipt_hash the SHA-384 of
+the signed bytes (96 lower-case hex digits), each signature line {key_id, algorithm, signature}. It is judged
+under the relying party's floor (--floor): nss rests the verdict on an ML-DSA-87 line alone; commercial requires
+an ML-DSA-87 line and an ECDSA P-384 line, both of which must verify. A line under a key the key file does not
+name is not looked at; a line of an algorithm this file does not know is refused when the key file names its
+key; an Ed25519 key signs no record of version 1. THE KEY FILE IS ONE TRUST ROOT here too: once a line's own entry
+has passed its checks, every other entry of the key file must be one this file reads: an object whose key_id,
+algorithm and public_key_fingerprint are text, a public_key in canonical base64 whose SHA-384 is the fingerprint, and,
+for an algorithm this file knows, that algorithm's raw form of the key (mldsa87: 2,592 bytes; ecdsa_p384: the 97 bytes
+0x04 || X || Y of a point of P-384; ed25519: 32 bytes). Otherwise the key file is refused as a whole
+(key_file_malformed, exit 5): an entry holding a key in another encoding (a compressed or hybrid point, a
+SubjectPublicKeyInfo) is not read, so it cannot stand beside the same key in its raw form unjudged. An entry of an
+algorithm this file does not know is read no further. VERDICTS.md ("Record version 1") states the order of the checks,
+every code and its exit; the code is judge_v1 below. The instant of verification (a key's verify_until) is --at
+when given, else this machine's clock, read once.
+
 THE RUNTIME. This file checks Ed25519 in its own standard-library arithmetic, so no runtime can refuse the
 algorithm to it, and it never answers "ed25519_unavailable_in_runtime": verify_receipt.exs's answer (exit 2,
-nothing judged) on an Erlang/OTP whose OpenSSL runs in FIPS mode, which refuses EdDSA (VERDICTS.md).
+nothing judged) on an Erlang/OTP whose OpenSSL runs in FIPS mode, which refuses EdDSA (VERDICTS.md). It checks
+ML-DSA-87 with the vendored file: when that file is absent, or is not the pinned one, an ML-DSA-87 signature it
+must check is not checked, and it answers exit 2, mldsa87_unavailable_in_runtime (nothing judged), as
+verify_receipt.exs does on an Erlang/OTP whose crypto has no ML-DSA-87.
 
 LOG CHECKPOINTS. With --checkpoint, a receipt that VERIFIED is also checked against a checkpoint of
 the evaluation environment's transparency log: its inclusion under a checkpoint signed by the log key
@@ -119,6 +161,7 @@ import json
 import os
 import re
 import sys
+import time
 
 # THE READING RULE. One rule, stated in VERDICTS.md ("how an input is read") and applied by this
 # file, by verify_receipt.exs and by the issuing system: what one of them reads, all three read, to
@@ -668,6 +711,17 @@ def window_lines(signed, at=None):
 # log's account of it. A witness key of type 0x06 (ML-DSA-44) is refused by name: ML-DSA is outside
 # the primitives this file computes (THE RULE THIS FILE BOUNDS, above).
 #
+# LOG VERSION 1 (CHECKPOINTS.md, "Log version 1"; the record format specification, section 8.6). A checkpoint whose
+# root line is the base64 of 48 bytes is one of log version 1: three lines (origin, size, the root of the log's SHA-384
+# tree over the same leaves), signed by a log key of type 0xff || "requisition.lab.log.checkpoint.v1/mldsa87" (an
+# ML-DSA-87 key; the signature is checked by the vendored file, THE RULE THIS FILE BOUNDS, exception 1). Against it
+# the log keys whose line the checkpoint has to carry are the policy's keys of version 1, the proofs and the held root
+# are those of the SHA-384 tree (a proof's hash is sha384), and a key change is the log's object of eight members
+# (type requisition.lab.log.key_transition.v1) that the old key endorsed AND the new key confirmed, both over 0x00 ||
+# "requisition.lab.log.key_transition.v1\n" || origin \n || size \n || base64 SHA-384 root \n || hex SHA-384 of the
+# previous key \n || hex SHA-384 of the new key \n. Against a checkpoint of version 0 nothing changes: the policy's
+# keys of version 0 (Ed25519, type 0x01) and the SHA-256 tree. A held root of the other tree's length is a usage error.
+#
 # Presence is the flag's and the member's, never the value's: a file given to a flag is given whatever
 # JSON value it holds (false, null, 0, "" or [] is judged as a proof or a key-transition record of the
 # wrong form), and a member written as null is present (a proof's hash is absent or "sha256"; its
@@ -678,6 +732,14 @@ CHECKPOINT_FLAGS = ("--checkpoint", "--inclusion-proof", "--witness-policy", "--
                     "--consistency-proof", "--key-transition", "--held-state", "--held-to-transition-proof")
 CHECKPOINT_LEAF_TAG = b"requisition.lab.log.leaf.v1\n"
 CHECKPOINT_TRANSITION_TYPE = "requisition.lab.log.key_transition.v0"
+CHECKPOINT_V1_TYPE = b"\xff" + b"requisition.lab.log.checkpoint.v1/mldsa87"
+CHECKPOINT_TRANSITION_V1_TYPE = "requisition.lab.log.key_transition.v1"
+CHECKPOINT_TRANSITION_V1_MEMBERS = sorted(["type", "origin", "previous_checkpoint_size", "previous_checkpoint_root_sha384",
+                                           "previous_public_key", "new_public_key", "endorsement", "confirmation"])
+# the tree of each log version: its hash, the length of a root, and the name a proof gives it
+CHECKPOINT_TREES = {"sha256": (32, "SHA-256"), "sha384": (48, "SHA-384")}
+# the kind of the log keys of each log version
+CHECKPOINT_LOG_KINDS = {"sha256": "ed25519", "sha384": "mldsa87_v1"}
 _CHECKPOINT_DECIMAL = re.compile(r"(0|[1-9][0-9]{0,17})\Z")
 _CHECKPOINT_THRESHOLD = re.compile(r"[1-9][0-9]{0,17}\Z")
 _CHECKPOINT_HEX4 = re.compile(r"[0-9a-f]{8}\Z")
@@ -698,12 +760,12 @@ def _cp_b64(value):
     return b64(value)
 
 
-def _cp_hash(data):
-    return hashlib.sha256(data).digest()
+def _cp_hash(data, tree="sha256"):
+    return hashlib.new(tree, data).digest()
 
 
-def _cp_node(left, right):
-    return _cp_hash(b"\x01" + left + right)
+def _cp_node(left, right, tree="sha256"):
+    return _cp_hash(b"\x01" + left + right, tree)
 
 
 def checkpoint_key_id(name, key_type, public):
@@ -719,16 +781,19 @@ def checkpoint_vkey(text):
     blob = _cp_b64(parts[2])
     if blob is None:
         return None
+    key_type = blob[:1]
     if blob[:1] == b"\x01" and len(blob) == 33:
         kind = "ed25519"
     elif blob[:1] == b"\x04" and len(blob) == 33:
         kind = "cosig_ed25519"
     elif blob[:1] == b"\x06" and len(blob) == 1313:
         kind = "cosig_mldsa44"
+    elif blob.startswith(CHECKPOINT_V1_TYPE) and len(blob) == len(CHECKPOINT_V1_TYPE) + MLDSA87_PUBLIC_BYTES:
+        kind, key_type = "mldsa87_v1", CHECKPOINT_V1_TYPE
     else:
         return None
-    name, key_id, public = parts[0], bytes.fromhex(parts[1]), blob[1:]
-    if checkpoint_key_id(name, blob[:1], public) != key_id:
+    name, key_id, public = parts[0], bytes.fromhex(parts[1]), blob[len(key_type):]
+    if checkpoint_key_id(name, key_type, public) != key_id:
         return None
     return {"name": name, "id": key_id, "kind": kind, "public": public}
 
@@ -772,8 +837,9 @@ def checkpoint_policy(raw):
         word = fields[0]
         if word == "log" and len(fields) == 2:
             key = checkpoint_vkey(fields[1])
-            if key is None or key["kind"] != "ed25519":
-                raise CheckpointUsage("the witness policy, line %d: not an Ed25519 log vkey" % number)
+            if key is None or key["kind"] not in ("ed25519", "mldsa87_v1"):
+                raise CheckpointUsage("the witness policy, line %d: not a log vkey of log version 0 (Ed25519) or 1 "
+                                      "(ML-DSA-87)" % number)
             distinct(key, number)
             logs.append(key)
         elif word == "witness" and len(fields) == 3:
@@ -846,7 +912,9 @@ def checkpoint_one_path(components, quorum):
 
 
 def checkpoint_note(raw):
-    """A C2SP signed note carrying a checkpoint: (text, origin, size, SHA-256 root, [(name, raw)])."""
+    """A C2SP signed note carrying a checkpoint: (text, origin, size, root, [(name, raw)], tree). The tree is the log
+    version's: sha256 for a root of 32 bytes (version 0, its text three lines or more), sha384 for a root of 48 bytes
+    (version 1, its text exactly three lines)."""
     try:
         note = raw.decode("utf-8")
     except UnicodeDecodeError:
@@ -874,14 +942,20 @@ def checkpoint_note(raw):
     if len(rows) < 3 or "" in rows or not _CHECKPOINT_DECIMAL.match(rows[1]):
         raise CheckpointRefused("checkpoint_note_malformed", "the text is not origin, decimal size, root")
     root = _cp_b64(rows[2])
-    if root is None or len(root) != 32:
-        raise CheckpointRefused("checkpoint_note_malformed", "the root line is not a base64 SHA-256 hash")
-    return {"text": text, "origin": rows[0], "size": int(rows[1]), "root": root, "signatures": signatures}
+    if root is None or len(root) not in (32, 48):
+        raise CheckpointRefused("checkpoint_note_malformed", "the root line is not a base64 SHA-256 or SHA-384 hash")
+    if len(root) == 48 and len(rows) != 3:
+        raise CheckpointRefused("checkpoint_note_malformed", "a checkpoint of log version 1 has exactly three lines")
+    return {"text": text, "origin": rows[0], "size": int(rows[1]), "root": root, "signatures": signatures,
+            "tree": "sha256" if len(root) == 32 else "sha384"}
 
 
 def checkpoint_transition(record, origin, logs):
     """The new log key a key-transition record names, when its signed metadata carries the old key's
-    endorsement and the old key is one of the policy's log keys: (old key, new key)."""
+    endorsement and the old key is one of the policy's log keys: (old key, new key). The log's key change of log
+    version 1 (an object whose type is requisition.lab.log.key_transition.v1) is read by checkpoint_transition_v1."""
+    if isinstance(record, dict) and record.get("type") == CHECKPOINT_TRANSITION_V1_TYPE:
+        return checkpoint_transition_v1(record, origin, logs)
     try:
         signed = parse_json(record["signed_payload"])
         meta = signed["metadata"]
@@ -904,6 +978,39 @@ def checkpoint_transition(record, origin, logs):
         raise CheckpointRefused("checkpoint_transition_unendorsed",
                                 "the key change is not endorsed by a log key the witness policy names")
     return old[0], {"name": origin, "id": checkpoint_key_id(origin, b"\x01", new), "kind": "ed25519",
+                    "public": new, "size": size, "root": point}
+
+
+def checkpoint_transition_v1(record, origin, logs):
+    """The new log key of a key change of log version 1: exactly its eight members, this origin, two different
+    ML-DSA-87 keys, the old key's endorsement and the new key's confirmation both verifying over the message, the old
+    key one of the policy's log keys of version 1 for this origin: (old key, new key)."""
+    try:
+        previous, new = _cp_b64(record["previous_public_key"]), _cp_b64(record["new_public_key"])
+        endorsement, confirmation = _cp_b64(record["endorsement"]), _cp_b64(record["confirmation"])
+        size, root = record["previous_checkpoint_size"], record["previous_checkpoint_root_sha384"]
+        point = _cp_b64(root) if isinstance(root, str) else None
+        usable = (sorted(record) == CHECKPOINT_TRANSITION_V1_MEMBERS and record["origin"] == origin
+                  and None not in (previous, new, endorsement, confirmation, point)
+                  and len(previous) == MLDSA87_PUBLIC_BYTES and len(new) == MLDSA87_PUBLIC_BYTES and previous != new
+                  and len(point) == 48 and isinstance(size, int) and not isinstance(size, bool) and size >= 0)
+    except (KeyError, TypeError, ValueError):
+        usable = False
+    if not usable:
+        raise CheckpointRefused("checkpoint_transition_unendorsed",
+                                "the key change of log version 1 does not name this log's origin, two keys and both "
+                                "signatures")
+    message = (b"\x00" + ("%s\n%s\n%d\n%s\n%s\n%s\n" % (
+        CHECKPOINT_TRANSITION_V1_TYPE, origin, size, root, hashlib.sha384(previous).hexdigest(),
+        hashlib.sha384(new).hexdigest())).encode("utf-8"))
+    old = [key for key in logs if key["kind"] == "mldsa87_v1" and key["public"] == previous and key["name"] == origin]
+    if not old or not mldsa87_verify(endorsement, message, previous):
+        raise CheckpointRefused("checkpoint_transition_unendorsed",
+                                "the key change is not endorsed by a log key of log version 1 the witness policy names")
+    if not mldsa87_verify(confirmation, message, new):
+        raise CheckpointRefused("checkpoint_transition_unendorsed",
+                                "the key change is not confirmed by the new key it names")
+    return old[0], {"name": origin, "id": checkpoint_key_id(origin, CHECKPOINT_V1_TYPE, new), "kind": "mldsa87_v1",
                     "public": new, "size": size, "root": point}
 
 
@@ -939,6 +1046,8 @@ def checkpoint_cosigned(policy, note, logs):
             continue
         if key["kind"] == "ed25519":
             ok = ed25519_verify(raw[4:], note["text"].encode("utf-8"), key["public"])
+        elif key["kind"] == "mldsa87_v1":
+            ok = mldsa87_verify(raw[4:], note["text"].encode("utf-8"), key["public"])
         else:
             ok = _cp_cosignature(key, note["text"], raw)
         if not ok:
@@ -948,13 +1057,17 @@ def checkpoint_cosigned(policy, note, logs):
     if not verified:
         raise CheckpointRefused("checkpoint_no_trusted_signature",
                                 "no line of the checkpoint is by a key the witness policy names")
+    if not logs:
+        raise CheckpointRefused("checkpoint_no_trusted_signature",
+                                "the witness policy names no log key of log version %d, the checkpoint's"
+                                % (0 if note["tree"] == "sha256" else 1))
     if any(key["name"] != note["origin"] for key in logs):
         raise CheckpointRefused("checkpoint_origin_mismatch",
                                 "the checkpoint is for origin %r, not the log the witness policy names" % note["origin"])
     if any(key not in verified for key in logs):
         raise CheckpointRefused("checkpoint_no_trusted_signature",
                                 "the log key the witness policy names did not sign the checkpoint")
-    cosigners = [key for key in verified if key["kind"] != "ed25519"]
+    cosigners = [key for key in verified if key["kind"] not in ("ed25519", "mldsa87_v1")]
     if policy["quorum"] != "none" and not _cp_satisfied(
             policy, policy["quorum"], {(key["name"], key["id"]) for key in cosigners}):
         raise CheckpointRefused("checkpoint_quorum_not_met",
@@ -982,24 +1095,25 @@ def checkpoint_leaf(receipt):
             + signature + len(co).to_bytes(2, "big") + co)
 
 
-def _cp_proof(document, sizes):
-    """The proof hashes of a proof document whose hash is absent or sha256 (a null is neither) and whose sizes are
-    `sizes`."""
-    if not isinstance(document, dict) or document.get("hash", "sha256") != "sha256":
-        raise CheckpointRefused("checkpoint_proof_malformed", "a proof that is not an object over the SHA-256 tree")
+def _cp_proof(document, sizes, tree="sha256"):
+    """The proof hashes of a proof document over `tree` and whose sizes are `sizes`: for the SHA-256 tree its hash is
+    absent or sha256 (a null is neither), for the SHA-384 tree of log version 1 its hash is sha384."""
+    length, label = CHECKPOINT_TREES[tree]
+    if not isinstance(document, dict) or document.get("hash", "sha256") != tree:
+        raise CheckpointRefused("checkpoint_proof_malformed", "a proof that is not an object over the %s tree" % label)
     for name, value in sizes.items():
         found = member(document, name)
         if not isinstance(found, int) or isinstance(found, bool) or found != value:
             raise CheckpointRefused("checkpoint_proof_malformed", "the proof's %s is %r, not %d" % (name, found, value))
     hashes = member(document, "proof")
     out = [_cp_b64(h) for h in hashes] if isinstance(hashes, list) else None
-    if out is None or any(h is None or len(h) != 32 for h in out):
-        raise CheckpointRefused("checkpoint_proof_malformed", "the proof is not a list of base64 SHA-256 hashes")
+    if out is None or any(h is None or len(h) != length for h in out):
+        raise CheckpointRefused("checkpoint_proof_malformed", "the proof is not a list of base64 %s hashes" % label)
     return out
 
 
-def checkpoint_verify_inclusion(leaf_hash, index, size, proof, root):
-    """RFC 9162 section 2.1.3.2."""
+def checkpoint_verify_inclusion(leaf_hash, index, size, proof, root, tree="sha256"):
+    """RFC 9162 section 2.1.3.2, over `tree`."""
     if not 0 <= index < size:
         return False
     fn, sn, r = index, size - 1, leaf_hash
@@ -1007,19 +1121,19 @@ def checkpoint_verify_inclusion(leaf_hash, index, size, proof, root):
         if sn == 0:
             return False
         if fn & 1 or fn == sn:
-            r = _cp_node(p, r)
+            r = _cp_node(p, r, tree)
             while not fn & 1 and fn != 0:
                 fn >>= 1
                 sn >>= 1
         else:
-            r = _cp_node(r, p)
+            r = _cp_node(r, p, tree)
         fn >>= 1
         sn >>= 1
     return sn == 0 and r == root
 
 
-def checkpoint_verify_consistency(first, second, proof, first_root, second_root):
-    """RFC 9162 section 2.1.4.2, for 0 < first < second."""
+def checkpoint_verify_consistency(first, second, proof, first_root, second_root, tree="sha256"):
+    """RFC 9162 section 2.1.4.2, for 0 < first < second, over `tree`."""
     if not 0 < first < second or not proof:
         return False
     path = [first_root] + proof if first & (first - 1) == 0 else list(proof)
@@ -1032,12 +1146,12 @@ def checkpoint_verify_consistency(first, second, proof, first_root, second_root)
         if sn == 0:
             return False
         if fn & 1 or fn == sn:
-            fr, sr = _cp_node(c, fr), _cp_node(c, sr)
+            fr, sr = _cp_node(c, fr, tree), _cp_node(c, sr, tree)
             while not fn & 1 and fn != 0:
                 fn >>= 1
                 sn >>= 1
         else:
-            sr = _cp_node(sr, c)
+            sr = _cp_node(sr, c, tree)
         fn >>= 1
         sn >>= 1
     return sn == 0 and fr == first_root and sr == second_root
@@ -1048,15 +1162,22 @@ def checkpoint_check(receipt, inputs):
     prints, or CheckpointRefused / CheckpointUsage."""
     policy = checkpoint_policy(inputs["witness-policy"])
     note = checkpoint_note(inputs["checkpoint"])
-    logs, lines, new = list(policy["logs"]), [], None
+    tree = note["tree"]
+    held = inputs.get("held")
+    if held is not None and len(held[1]) != CHECKPOINT_TREES[tree][0]:
+        raise CheckpointUsage("the held root is not a %s root, the root of the checkpoint's tree (log version %d)"
+                              % (CHECKPOINT_TREES[tree][1], 0 if tree == "sha256" else 1))
+    # the log keys of the checkpoint's log version (the policy's keys of the other version sign another text)
+    logs, lines, new = [key for key in policy["logs"] if key["kind"] == CHECKPOINT_LOG_KINDS[tree]], [], None
     if "key-transition" in inputs:
         old, new = checkpoint_transition(inputs["key-transition"], note["origin"], logs)
         logs = [new if key is old else key for key in logs]
         lines.append("key transition at size %d: the log key %s endorsed the key %s"
                      % (new["size"], old["id"].hex(), new["id"].hex()))
     cosigners = checkpoint_cosigned(policy, note, logs)
-    lines = ["origin %s, size %d, root sha256 %s" % (note["origin"], note["size"],
-                                                     base64.b64encode(note["root"]).decode("ascii"))] + lines
+    lines = ["origin %s, size %d, root %s %s%s" % (note["origin"], note["size"], tree,
+                                                   base64.b64encode(note["root"]).decode("ascii"),
+                                                   "" if tree == "sha256" else " (log version 1)")] + lines
     lines += ["signed by the log key %s+%s" % (key["name"], key["id"].hex()) for key in logs]
     lines.append("witness quorum %s met; cosigned by %s" % (
         policy["quorum"], ", ".join("%s (key %s)" % (k["name"], k["id"].hex()) for k in cosigners) or "no witness"))
@@ -1064,16 +1185,16 @@ def checkpoint_check(receipt, inputs):
     index = member(document, "leaf_index") if isinstance(document, dict) else None
     if not isinstance(index, int) or isinstance(index, bool):
         raise CheckpointRefused("checkpoint_proof_malformed", "the inclusion proof has no integer leaf_index")
-    proof = _cp_proof(document, {"tree_size": note["size"]})
-    leaf_hash = _cp_hash(b"\x00" + checkpoint_leaf(receipt))
+    proof = _cp_proof(document, {"tree_size": note["size"]}, tree)
+    leaf_hash = _cp_hash(b"\x00" + checkpoint_leaf(receipt), tree)
     # leaf_hash, where the member is written (null included), must be this receipt's leaf hash
     if "leaf_hash" in document and _cp_b64(document["leaf_hash"]) != leaf_hash:
         raise CheckpointRefused("checkpoint_inclusion_invalid", "the proof's leaf_hash is not this receipt's leaf")
-    if not checkpoint_verify_inclusion(leaf_hash, index, note["size"], proof, note["root"]):
+    if not checkpoint_verify_inclusion(leaf_hash, index, note["size"], proof, note["root"], tree):
         raise CheckpointRefused("checkpoint_inclusion_invalid",
                                 "the receipt is not leaf %d of the tree of size %d" % (index, note["size"]))
-    lines.append("the receipt is leaf %d of %d (RFC 9162 inclusion proof, SHA-256)" % (index, note["size"]))
-    held = inputs.get("held")
+    lines.append("the receipt is leaf %d of %d (RFC 9162 inclusion proof, %s)"
+                 % (index, note["size"], CHECKPOINT_TREES[tree][1]))
     if held is not None and held[2] is not None and held[2] != note["origin"]:
         raise CheckpointUsage("the held-state file is for the log %r, not %r" % (held[2], note["origin"]))
     if new is not None:
@@ -1096,8 +1217,8 @@ def checkpoint_check(receipt, inputs):
                                         "the held size %d is below the key transition at size %d and no proof from "
                                         "the held tree to the transition point is given (--held-to-transition-proof)"
                                         % (held[0], new["size"]))
-            proof = _cp_proof(inputs["held-to-transition-proof"], {"old": held[0], "new": new["size"]})
-            if not checkpoint_verify_consistency(held[0], new["size"], proof, held[1], new["root"]):
+            proof = _cp_proof(inputs["held-to-transition-proof"], {"old": held[0], "new": new["size"]}, tree)
+            if not checkpoint_verify_consistency(held[0], new["size"], proof, held[1], new["root"], tree):
                 raise CheckpointRefused("checkpoint_consistency_invalid", "the tree the key transition names at size %d "
                                         "does not extend the held tree of size %d" % (new["size"], held[0]))
             lines.append("held size %d is below the key transition at size %d: the transition's tree extends the held "
@@ -1121,8 +1242,8 @@ def checkpoint_check(receipt, inputs):
             raise CheckpointRefused("checkpoint_consistency_unproven",
                                     "the checkpoint is larger than the held size %d and no consistency proof is given"
                                     % held[0])
-        proof = _cp_proof(inputs["consistency-proof"], {"old": held[0], "new": note["size"]})
-        if not checkpoint_verify_consistency(held[0], note["size"], proof, held[1], note["root"]):
+        proof = _cp_proof(inputs["consistency-proof"], {"old": held[0], "new": note["size"]}, tree)
+        if not checkpoint_verify_consistency(held[0], note["size"], proof, held[1], note["root"], tree):
             raise CheckpointRefused("checkpoint_consistency_invalid", "the tree of size %d does not extend the held "
                                     "tree of size %d" % (note["size"], held[0]))
         lines.append("not older than the held size %d: consistent with it (RFC 9162 consistency proof)" % held[0])
@@ -1131,7 +1252,8 @@ def checkpoint_check(receipt, inputs):
 
 
 def checkpoint_state_text(note):
-    """The held-state file's text for a checkpoint: its origin, size and SHA-256 root."""
+    """The held-state file's text for a checkpoint: its origin, size and root (SHA-256, or SHA-384 for log version
+    1)."""
     return json.dumps({"origin": note["origin"], "root": base64.b64encode(note["root"]).decode("ascii"),
                        "size": note["size"]}, sort_keys=True) + "\n"
 
@@ -1159,8 +1281,9 @@ def checkpoint_held(opts):
     else:
         return None
     root = _cp_b64(root_text) if isinstance(root_text, str) else None
-    if not _CHECKPOINT_DECIMAL.match(size) or int(size) < 1 or root is None or len(root) != 32:
-        raise CheckpointUsage("a held size is a decimal of at least 1, and a held root a base64 SHA-256 hash")
+    if not _CHECKPOINT_DECIMAL.match(size) or int(size) < 1 or root is None or len(root) not in (32, 48):
+        raise CheckpointUsage("a held size is a decimal of at least 1, and a held root a base64 SHA-256 or SHA-384 "
+                              "hash")
     return int(size), root, origin
 
 
@@ -1169,7 +1292,9 @@ def checkpoint_held(opts):
 # never handed --write-held-state. The write never lowers the file and never happens in place: under an exclusive lock
 # file <file>.lock (created, never waited on), the file is read again; it is replaced, by a temporary file in its own
 # directory flushed, synced and renamed over it, only when it is still what this run read at its start and it is
-# absent, or names the same origin with a smaller size. A test passes HELD_STATE_HOOK through runpy's init_globals to
+# absent, or names the same origin with a smaller size. The temporary file is created new, never through a name that
+# is there (O_CREAT|O_EXCL|O_NOFOLLOW, mode 0600 at its creation, a random name): a link planted beside the file is
+# never written through, and the write is then refused. A test passes HELD_STATE_HOOK through runpy's init_globals to
 # act between this run's read and its write; in every other run it is None.
 HELD_STATE_HOOK = globals().get("HELD_STATE_HOOK")
 
@@ -1188,7 +1313,7 @@ def write_held_state(path, text, origin, size, before, read):
         raise ValueError("cannot write the held-state file: %s exists (another run, or a stale lock to remove)" % lock)
     except OSError as error:
         raise ValueError("cannot write the held-state file %s: %s" % (path, error))
-    temporary = os.path.join(os.path.dirname(os.path.abspath(path)), ".%s.%d.tmp" % (os.path.basename(path), os.getpid()))
+    temporary = None  # set once this run has created it: only a file this run made is ever removed
     try:
         try:
             now = read(path)
@@ -1202,16 +1327,23 @@ def write_held_state(path, text, origin, size, before, read):
         if before is not None and not (before.get("origin") == origin and isinstance(held_size, int)
                                        and not isinstance(held_size, bool) and held_size < size):
             return None
-        with open(temporary, "w", encoding="utf-8") as handle:
+        name = os.path.join(os.path.dirname(os.path.abspath(path)),
+                            ".%s.%s.tmp" % (os.path.basename(path), os.urandom(8).hex()))
+        descriptor = os.open(name, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        temporary = name
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
             handle.write(text)
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(temporary, path)
+        temporary = None
         return "log checkpoint: the held-state file now holds size %d" % size
     except OSError as error:
         raise ValueError("cannot write the held-state file %s: %s" % (path, error))
     finally:
-        for leftover in (temporary, lock):  # the temporary is left only when the rename did not happen
+        for leftover in (temporary, lock):  # the temporary is there only when the rename did not happen
+            if leftover is None:
+                continue
             try:
                 os.remove(leftover)
             except OSError:
@@ -1261,6 +1393,434 @@ def checkpoint_inputs(opts):
     return inputs
 
 
+# --- ECDSA P-384 with SHA-384 verification (FIPS 186-5 section 6.4.2) -----------------------------------------------
+# THE RULE THIS FILE BOUNDS, exception 2: verify only, for the ECDSA P-384 line of a record of version 1. The
+# curve is P-384 of SP 800-186 section 3.2.1.4: y^2 = x^3 - 3x + b over the prime field of p, a group of prime order n
+# (cofactor 1), so every point on the curve but the point at infinity is in the group. Points are added in Jacobian
+# coordinates (X, Y, Z) for x = X/Z^2, y = Y/Z^3, with Z = 0 for the point at infinity, and one inversion at the end.
+# Nothing here is secret, so nothing needs to run in constant time. THE FORMS (section 7.5 of the record format
+# specification) are judged before the arithmetic: a public key is the 97 bytes 0x04 || X || Y with X and Y below p
+# and the point on the curve (a compressed point, a SubjectPublicKeyInfo, anything else is no key); a signature is the
+# 96 bytes r || s with 1 <= r, s <= n - 1 (a DER signature is no signature). Both s and n - s are accepted: there is
+# no low-S rule.
+P384_P = 2 ** 384 - 2 ** 128 - 2 ** 96 + 2 ** 32 - 1
+P384_N = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+P384_B = 0xB3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF
+P384_G = (0xAA87CA22BE8B05378EB1C71EF320AD746E1D3B628BA79B9859F741E082542A385502F25DBF55296C3A545E3872760AB7,
+          0x3617DE4A96262C6F5D9E98BF9292DC29F8F41DBD289A147CE9DA3113B5F0B8C00A60B1CE1D7E819D7A431D7C90EA0E5F)
+
+
+def p384_public_key(raw):
+    """(x, y) when `raw` is the 97 bytes 0x04 || X || Y of a point on P-384 with X and Y below p, else None."""
+    if not isinstance(raw, bytes) or len(raw) != 97 or raw[0] != 4:
+        return None
+    x, y = int.from_bytes(raw[1:49], "big"), int.from_bytes(raw[49:], "big")
+    if x >= P384_P or y >= P384_P or (y * y - (x * x * x - 3 * x + P384_B)) % P384_P != 0:
+        return None
+    return x, y
+
+
+def p384_signature(raw):
+    """(r, s) when `raw` is the 96 bytes r || s, big-endian, with 1 <= r, s <= n - 1, else None."""
+    if not isinstance(raw, bytes) or len(raw) != 96:
+        return None
+    r, s = int.from_bytes(raw[:48], "big"), int.from_bytes(raw[48:], "big")
+    if not (1 <= r < P384_N and 1 <= s < P384_N):
+        return None
+    return r, s
+
+
+def _p384_double(point):
+    x1, y1, z1 = point
+    if z1 == 0 or y1 == 0:
+        return (1, 1, 0)
+    delta = z1 * z1 % P384_P
+    gamma = y1 * y1 % P384_P
+    beta = x1 * gamma % P384_P
+    alpha = 3 * (x1 - delta) * (x1 + delta) % P384_P
+    x3 = (alpha * alpha - 8 * beta) % P384_P
+    z3 = ((y1 + z1) * (y1 + z1) - gamma - delta) % P384_P
+    y3 = (alpha * (4 * beta - x3) - 8 * gamma * gamma) % P384_P
+    return (x3, y3, z3)
+
+
+def _p384_add(p1, p2):
+    """p1 + p2 for any two points: either at infinity, equal (a doubling) or opposite (the point at infinity)."""
+    x1, y1, z1 = p1
+    x2, y2, z2 = p2
+    if z1 == 0:
+        return p2
+    if z2 == 0:
+        return p1
+    z1z1, z2z2 = z1 * z1 % P384_P, z2 * z2 % P384_P
+    u1, u2 = x1 * z2z2 % P384_P, x2 * z1z1 % P384_P
+    s1, s2 = y1 * z2 * z2z2 % P384_P, y2 * z1 * z1z1 % P384_P
+    if u1 == u2:
+        return _p384_double(p1) if s1 == s2 else (1, 1, 0)
+    h, r = (u2 - u1) % P384_P, (s2 - s1) % P384_P
+    hh = h * h % P384_P
+    hhh = h * hh % P384_P
+    v = u1 * hh % P384_P
+    x3 = (r * r - hhh - 2 * v) % P384_P
+    y3 = (r * (v - x3) - s1 * hhh) % P384_P
+    return (x3, y3, h * z1 * z2 % P384_P)
+
+
+def p384_verify(signature, message, public_key):
+    """True when `signature` (r || s) is a valid ECDSA P-384 signature with SHA-384 over `message` under `public_key`
+    (0x04 || X || Y); False for every other input, a form refused before the arithmetic among them (FIPS 186-5 section
+    6.4.2: e = SHA-384(M) as an integer, w = s^-1 mod n, R = (e w mod n) G + (r w mod n) Q, valid when R is not the
+    point at infinity and its x mod n is r)."""
+    point, pair = p384_public_key(public_key), p384_signature(signature)
+    if point is None or pair is None:
+        return False
+    r, s = pair
+    e = int.from_bytes(hashlib.sha384(message).digest(), "big")
+    w = pow(s, -1, P384_N)
+    u1, u2 = e * w % P384_N, r * w % P384_N
+    g, q = (P384_G[0], P384_G[1], 1), (point[0], point[1], 1)
+    both = _p384_add(g, q)
+    total = (1, 1, 0)
+    for bit in range(max(u1.bit_length(), u2.bit_length()) - 1, -1, -1):
+        total = _p384_double(total)
+        pick = ((u1 >> bit) & 1, (u2 >> bit) & 1)
+        if pick == (1, 1):
+            total = _p384_add(total, both)
+        elif pick == (1, 0):
+            total = _p384_add(total, g)
+        elif pick == (0, 1):
+            total = _p384_add(total, q)
+    x, _, z = total
+    if z == 0:
+        return False
+    return x * pow(z * z % P384_P, -1, P384_P) % P384_P % P384_N == r
+
+# --- ML-DSA-87 verification: the vendored file (THE RULE THIS FILE BOUNDS, exception 1) --------------------------
+# vendor/mldsa.py beside this file: Filippo Valsorda's pure-Python mldsa 1.0.1 (CC0-1.0 OR 0BSD), the file the offline
+# verifier kit ships as verifier/vendor/mldsa.py and loads under the same pin. It is loaded by its path (python3 -I puts
+# no directory on sys.path), only when an ML-DSA-87 signature is to be checked, and only when its bytes hash to
+# MLDSA_SHA256; otherwise nothing is checked (MldsaUnavailable: exit 2, mldsa87_unavailable_in_runtime).
+# The path is found when the file is first needed, from this file's own path; a caller that executes this file's
+# source without one (to borrow its Ed25519 routine) has no vendored file beside it, and checks no ML-DSA-87.
+MLDSA_RELATIVE = os.path.join("vendor", "mldsa.py")
+MLDSA_SHA256 = "0e8885d01ed76919f3152caa160f90949c03efc6a3748865aaf4beb2737c7a4a"
+# FIPS 204 Table 2: the raw public key and the signature of ML-DSA-87
+MLDSA87_PUBLIC_BYTES, MLDSA87_SIGNATURE_BYTES = 2592, 4627
+_MLDSA = []
+
+
+class MldsaUnavailable(Exception):
+    pass
+
+
+def load_mldsa():
+    """The vendored verifier as a module, read once; MldsaUnavailable when vendor/mldsa.py beside this file cannot be
+    read or is not the pinned file."""
+    if _MLDSA:
+        return _MLDSA[0]
+    here = globals().get("__file__")
+    if not isinstance(here, str):
+        raise MldsaUnavailable("this file was not run from a path, so no vendor/mldsa.py beside it can be found")
+    path = os.path.join(os.path.dirname(os.path.abspath(here)), MLDSA_RELATIVE)
+    try:
+        with open(path, "rb") as handle:
+            source = handle.read()
+    except OSError as error:
+        raise MldsaUnavailable("vendor/mldsa.py beside this file cannot be read (%s)" % error.strerror)
+    if hashlib.sha256(source).hexdigest() != MLDSA_SHA256:
+        raise MldsaUnavailable("vendor/mldsa.py beside this file is not the pinned file (its sha256 is %s; the pinned "
+                               "sha256 is %s)" % (hashlib.sha256(source).hexdigest(), MLDSA_SHA256))
+    name = "verify_receipt_vendored_mldsa"
+    module = type(sys)(name)
+    module.__file__ = path
+    sys.modules[name] = module  # its dataclasses look the module up while the classes are built
+    exec(compile(source, path, "exec"), module.__dict__)
+    _MLDSA.append(module)
+    return module
+
+
+def mldsa87_verify(signature, message, public_key):
+    """True when `signature` is a valid ML-DSA-87 signature over `message` under `public_key`: FIPS 204 Algorithm 3,
+    the pure form, with the empty context. MldsaUnavailable when the vendored file is not there to check it."""
+    mldsa = load_mldsa()
+    try:
+        mldsa.VerificationKey(public_key, parameters=mldsa.ParameterSet.ML_DSA_87).verify(signature, message)
+    except (mldsa.VerificationError, ValueError):
+        return False
+    return True
+
+
+# --- THE CUTOVER INSTANT (the header; VERDICTS.md, "The cutover instant") -------------------------------------------
+# The instant taken when the relying party gives none: None. No cutover instant is built in; a relying party gives one
+# with --pq-required-from.
+PQ_REQUIRED_FROM_DEFAULT = None
+
+
+def v0_post_quantum(receipt, payload, receipt_hash, metadata, entries, occurred):
+    """(None, line) when the receipt's co-signature is a verified ML-DSA-87 signature over its own signed bytes, else
+    (the reason in words, None). The co-signature: a member cosignature (carries_cosignature) over the same
+    signed_payload and receipt_hash; the signed metadata.cosign names its key_id with the status "signed"; the
+    registry names that key_id once, as an mldsa87 entry, and every entry that holds its public key lets it sign at
+    occurred_at (status active, or retired with a valid_to; valid_from <= occurred_at < valid_to); its signature is
+    canonical base64 of ML-DSA-87's size and verifies. Every entry of the registry has passed its own form (THE
+    REGISTRY IS ONE TRUST ROOT) before this runs. MldsaUnavailable when the vendored file is not there."""
+    if not carries_cosignature(receipt):
+        return "the receipt carries no co-signature", None
+    cosignature = receipt["cosignature"]
+    if cosignature["signed_payload"] != payload or cosignature["receipt_hash"] != receipt_hash:
+        return "its co-signature does not cover the receipt's own signed_payload and receipt_hash", None
+    key_id = cosignature["key_id"]
+    cosign = member(metadata, "cosign")
+    if member(cosign, "status") != "signed" or member(cosign, "key_id") != key_id:
+        return "the signed metadata.cosign does not name the co-signature's key_id with the status \"signed\"", None
+    named = [e for e in entries if member(e, "key_id") == key_id]
+    if len(named) != 1 or member(named[0], "algorithm") != "mldsa87":
+        return "the registry does not name the co-signature's key_id %s once as an mldsa87 entry" % repr(key_id)[:128], None
+    raw_key = b64(member(named[0], "public_key"))
+    for other in [e for e in entries if isinstance(e, dict) and b64(member(e, "public_key")) == raw_key]:
+        status, valid_to = member(other, "status"), member(other, "valid_to")
+        if status not in ("active", "retired") or (status == "retired" and valid_to is None):
+            return "an entry of the co-signing key carries the status %s" % repr(status)[:64], None
+        if occurred < timestamp(member(other, "valid_from")) or (valid_to is not None and occurred >= timestamp(valid_to)):
+            return "the receipt was signed outside the co-signing key's window", None
+    signature = b64(cosignature["signature"])
+    if raw_key is None or len(raw_key) != MLDSA87_PUBLIC_BYTES or signature is None \
+            or len(signature) != MLDSA87_SIGNATURE_BYTES:
+        return "the co-signature is not an ML-DSA-87 signature of its size under a key of its size", None
+    if not mldsa87_verify(signature, payload.encode("utf-8"), raw_key):
+        return "the ML-DSA-87 co-signature does not verify under key_id %s" % repr(key_id)[:128], None
+    return None, ("ML-DSA-87 (FIPS 204) co-signature: valid under key_id %s (pure, empty context; checked by the "
+                  "vendored mldsa 1.0.1, sha256 %s...)" % (repr(key_id)[:128], MLDSA_SHA256[:16]))
+
+
+# --- RECORD VERSION 1 (the header; VERDICTS.md, "Record version 1") --------------------------------------------------
+# The floors: the algorithms whose lines decide the verdict, each of which must have a line that verifies.
+FLOORS = {"nss": ("mldsa87",), "commercial": ("mldsa87", "ecdsa_p384")}
+V1_ALGORITHMS = ("mldsa87", "ecdsa_p384")
+# the algorithms this file knows; a line of any other is refused when the key file names its key (an ed25519 line is
+# known, and refused by the key's algorithm)
+V1_KNOWN = V1_ALGORITHMS + ("ed25519",)
+V1_LINE = ("key_id", "algorithm", "signature")
+V1_V0_MEMBERS = ("signature", "key_id")
+# the signed bytes of a record of version 1 are at most this many bytes, whatever the algorithm
+V1_SIGNED_BYTES_BOUND = 4096
+# THE KEY RULE OF VERSION 1, in its order: the first refusal over every entry that holds the line's public key decides
+V1_KEY_RULE = ("key_algorithm_not_v1", "key_revoked", "key_status_unusable", "key_window_unreadable",
+               "signed_instant_unreadable", "key_not_valid_at_signing", "key_verification_ended")
+# the raw form of a key of each algorithm this file knows (THE KEY FILE IS ONE TRUST ROOT, the header)
+V1_RAW_FORMS = {"mldsa87": "2,592 bytes", "ecdsa_p384": "the 97 bytes 0x04 || X || Y of a point of P-384",
+                "ed25519": "32 bytes"}
+V1_ALGORITHM_NAMES = {"mldsa87": "ML-DSA-87 (FIPS 204)", "ecdsa_p384": "ECDSA P-384 (FIPS 186-5, SHA-384)"}
+
+
+def v1_instant(opts):
+    """The instant of verification: --at when given, else this machine's clock, read once (UTC)."""
+    if "at" in opts:
+        return timestamp(opts["at"])
+    return timestamp("%04d-%02d-%02dT%02d:%02d:%02dZ" % time.gmtime()[:6])
+
+
+def v1_key_standing(entry, occurred, instant):
+    """None when the entry lets its key sign the record at `occurred` and be verified at `instant`, else the first
+    refusal in V1_KEY_RULE's order: its algorithm, its status, its window, the signed instant, the signing window, the
+    verification window. A member written as null and an absent one are alike."""
+    if member(entry, "algorithm") not in V1_ALGORITHMS:
+        return "key_algorithm_not_v1"
+    status, sign_until, verify_until = member(entry, "status"), member(entry, "sign_until"), member(entry, "verify_until")
+    if status in ("compromised", "revoked"):
+        return "key_revoked"
+    if status not in ("active", "retired") or (status == "retired" and sign_until is None):
+        return "key_status_unusable"
+    valid_from = timestamp(member(entry, "valid_from"))
+    signs_until = None if sign_until is None else timestamp(sign_until)
+    verifies_until = None if verify_until is None else timestamp(verify_until)
+    if (valid_from is None or (sign_until is not None and signs_until is None)
+            or (verify_until is not None and verifies_until is None) or (verify_until is not None and sign_until is None)
+            or (verifies_until is not None and verifies_until < signs_until)):
+        return "key_window_unreadable"
+    if occurred is None:
+        return "signed_instant_unreadable"
+    if occurred < valid_from or (signs_until is not None and occurred >= signs_until):
+        return "key_not_valid_at_signing"
+    if verifies_until is not None and instant >= verifies_until:
+        return "key_verification_ended"
+    return None
+
+
+def v1_entry_form_fault(item):
+    """None when a key file entry of version 1 is one this file reads, else what fails, in words: an object whose key_id,
+    algorithm and public_key_fingerprint are text (the key_id not the empty text, which names no key), whose public_key
+    is canonical base64, whose fingerprint is the SHA-384 of those bytes (lower-case hex), and, for an algorithm this
+    file knows, whose key is that algorithm's raw form (THE KEY FILE IS ONE TRUST ROOT, the header). An entry of another algorithm is read no further. Its status and its
+    window are the key rule's, for every entry that holds the public key of a line looked at."""
+    if not isinstance(item, dict):
+        return "is not an object"
+    if not all(isinstance(member(item, name), str) for name in ("key_id", "algorithm", "public_key_fingerprint")):
+        return "has no key_id, algorithm or public_key_fingerprint that is text"
+    if member(item, "key_id") == "":
+        return "has a key_id that is the empty text, which names no key"
+    raw = b64(member(item, "public_key"))
+    if raw is None:
+        return "has no public_key that is canonical base64"
+    if member(item, "public_key_fingerprint") != hashlib.sha384(raw).hexdigest():
+        return "does not hash to its own public_key_fingerprint (the SHA-384 of its public_key, lower-case hex)"
+    algorithm = member(item, "algorithm")
+    if ((algorithm == "mldsa87" and len(raw) != MLDSA87_PUBLIC_BYTES)
+            or (algorithm == "ecdsa_p384" and p384_public_key(raw) is None)
+            or (algorithm == "ed25519" and len(raw) != KEY_BYTES["ed25519"])):
+        return "does not hold the raw form of an %s key (%s)" % (algorithm, V1_RAW_FORMS[algorithm])
+    return None
+
+
+V1_EXITS = {
+    "floor_missing": EXIT_USAGE, "floor_unknown": EXIT_USAGE, "mldsa87_unavailable_in_runtime": EXIT_USAGE,
+    "envelope_malformed": EXIT_INVALID, "receipt_hash_mismatch": EXIT_INVALID, "line_algorithm_mismatch": EXIT_INVALID,
+    "signature_malformed": EXIT_INVALID, "signed_bytes_over_bound": EXIT_INVALID, "signature_invalid": EXIT_INVALID,
+}
+V1_HEADINGS = {EXIT_USAGE: "usage: ", EXIT_INVALID: "SIGNATURE INVALID — ", EXIT_NO_TRUST: "TRUST NOT ESTABLISHED — "}
+
+
+def v1_refuse(code, message):
+    """Refuse a record of version 1: the exit is the code's (V1_EXITS; every other code is a trust question, 5)."""
+    exit_code = V1_EXITS.get(code, EXIT_NO_TRUST)
+    die(exit_code, V1_HEADINGS[exit_code] + message, verdict_code=code)
+
+
+def judge_v1(receipt, registry, checkpoint, opts):
+    """Judge a record of version 1 and exit. The order is VERDICTS.md's ("Record version 1"): the floor; the envelope
+    and its receipt hash; the key file's entries; each line in the order of the envelope (a key_id that is the empty
+    text or one the key file does not name: not looked at; named twice; an algorithm this file does not know; not its
+    key's algorithm; a key of another algorithm than version 1's; an algorithm the floor does not name: not looked
+    at; the key rule; the public key, its fingerprint and its form; every other entry of the key file read; the
+    signature's form; the bound on the signed bytes; the signature); then the lines the floor requires. The first
+    refusal is the verdict."""
+    if checkpoint is not None:
+        die(EXIT_USAGE, "usage: the log checkpoint is checked for a record of version 0 only; this record is of "
+            "version 1")
+    floor = opts.get("floor")
+    if floor is None:
+        v1_refuse("floor_missing", "a record of version 1 is judged under the floor the relying party gives, and none "
+                  "was given: --floor nss (an ML-DSA-87 signature decides alone) or --floor commercial (an ML-DSA-87 "
+                  "and an ECDSA P-384 signature, both of which must verify). Nothing was judged.")
+    if floor not in FLOORS:
+        v1_refuse("floor_unknown", "the floor %s is neither nss nor commercial. Nothing was judged." % repr(floor)[:64])
+
+    payload, receipt_hash, lines = (member(receipt, "signed_payload"), member(receipt, "receipt_hash"),
+                                    member(receipt, "signatures"))
+    if (not isinstance(payload, str) or not isinstance(receipt_hash, str) or not isinstance(lines, list)
+            or any(name in receipt for name in V1_V0_MEMBERS)
+            or not all(isinstance(line, dict) and all(isinstance(member(line, n), str) for n in V1_LINE)
+                       for line in lines)):
+        v1_refuse("envelope_malformed", "the record of version 1 is not an envelope of signed_payload (text), "
+                  "receipt_hash (text) and signatures (a list of lines, each an object whose key_id, algorithm and "
+                  "signature are text), with no member signature or key_id of a record of version 0.")
+    signed_bytes = payload.encode("utf-8")
+    if hashlib.sha384(signed_bytes).hexdigest() != receipt_hash:
+        v1_refuse("receipt_hash_mismatch", "the record's receipt_hash is not the SHA-384 of its signed bytes.")
+
+    entries = member(registry, "entries")
+    if not isinstance(entries, list):
+        v1_refuse("registry_missing_key", "the key file carries no entries list.")
+
+    try:
+        signed = parse_json(payload)
+    except ValueError:
+        signed = None
+    occurred = timestamp(member(signed, "occurred_at"))
+    instant = v1_instant(opts)
+    required, verified, report = FLOORS[floor], [], []
+
+    for number, line in enumerate(lines, 1):
+        key_id, algorithm = line["key_id"], line["algorithm"]
+        shown_line = "line %d (key_id %s, %s)" % (number, repr(key_id)[:128], repr(algorithm)[:64])
+        # A key_id that is the empty text names no key, whatever the key file holds under that text (as for version 0)
+        named = [e for e in entries if member(e, "key_id") == key_id] if key_id != "" else []
+        if not named:
+            report.append("%s: not looked at: %s" % (shown_line, "a key_id that is the empty text names no key"
+                                                     if key_id == "" else "the key file does not name its key"))
+            continue
+        if len(named) > 1:
+            v1_refuse("registry_duplicate_key", "the key file names key_id %s %d times, so %s has no one key."
+                      % (repr(key_id)[:128], len(named), shown_line))
+        entry = named[0]
+        if algorithm not in V1_KNOWN:
+            v1_refuse("line_algorithm_unknown", "%s names an algorithm this verifier does not know, under a key the "
+                      "key file names." % shown_line)
+        if algorithm != member(entry, "algorithm"):
+            v1_refuse("line_algorithm_mismatch", "%s names an algorithm that is not its key's (%s)."
+                      % (shown_line, repr(member(entry, "algorithm"))[:64]))
+        if algorithm not in V1_ALGORITHMS:
+            v1_refuse("key_algorithm_not_v1", "%s is under a key of the algorithm %s, which signs no record of "
+                      "version 1." % (shown_line, algorithm))
+        if algorithm not in required:
+            report.append("%s: not looked at: the floor %s rests on %s" % (shown_line, floor, " and ".join(required)))
+            continue
+
+        raw_key = b64(member(entry, "public_key"))
+        group = [entry] + [e for e in entries if isinstance(e, dict) and e is not entry and raw_key is not None
+                           and b64(member(e, "public_key")) == raw_key]
+        reasons = [reason for reason in (v1_key_standing(e, occurred, instant) for e in group) if reason is not None]
+        if reasons:
+            reason = min(reasons, key=V1_KEY_RULE.index)
+            v1_refuse(reason, "%s: the key rule of version 1 refuses its key (%s)." % (shown_line, reason))
+
+        if raw_key is None:
+            v1_refuse("public_key_malformed", "%s: the key's public_key is not canonical base64." % shown_line)
+        if member(entry, "public_key_fingerprint") != hashlib.sha384(raw_key).hexdigest():
+            v1_refuse("key_fingerprint_mismatch", "%s: the key's public_key does not hash to its public_key_fingerprint "
+                      "(the SHA-384 of the raw key, lower-case hex)." % shown_line)
+        if (len(raw_key) != MLDSA87_PUBLIC_BYTES if algorithm == "mldsa87" else p384_public_key(raw_key) is None):
+            v1_refuse("public_key_malformed", "%s: the key's public_key is not the raw form of %s (%s)." % (
+                shown_line, algorithm, "2,592 bytes" if algorithm == "mldsa87"
+                else "97 bytes 0x04 || X || Y, X and Y below p, a point on P-384"))
+        # THE KEY FILE IS ONE TRUST ROOT (the header): every other entry is one this file reads, or the file is not used
+        for index, other in enumerate(entries):
+            fault = None if other is entry else v1_entry_form_fault(other)
+            if fault is not None:
+                v1_refuse("key_file_malformed", "%s: the key file's entry %d (key_id %s) %s, so the key file is refused "
+                          "as a whole: no entry is dropped in silence." % (shown_line, index, shown_id(other), fault))
+        raw_signature = b64(line["signature"])
+        if raw_signature is None or (len(raw_signature) != MLDSA87_SIGNATURE_BYTES if algorithm == "mldsa87"
+                                     else p384_signature(raw_signature) is None):
+            v1_refuse("signature_malformed", "%s: the signature is not the form of %s (%s)." % (
+                shown_line, algorithm, "canonical base64 of 4,627 bytes" if algorithm == "mldsa87"
+                else "canonical base64 of the 96 bytes r || s, 1 <= r, s <= n - 1; a DER signature is not one"))
+        if len(signed_bytes) > V1_SIGNED_BYTES_BOUND:
+            v1_refuse("signed_bytes_over_bound", "%s: the signed bytes are %d bytes; a record of version 1 signs at "
+                      "most %d." % (shown_line, len(signed_bytes), V1_SIGNED_BYTES_BOUND))
+        if algorithm == "mldsa87":
+            try:
+                valid = mldsa87_verify(raw_signature, signed_bytes, raw_key)
+            except MldsaUnavailable as why:
+                v1_refuse("mldsa87_unavailable_in_runtime", "%s: the ML-DSA-87 signature was not checked: %s. "
+                          "Nothing was judged." % (shown_line, why))
+            checked_by = "pure, empty context; checked by the vendored mldsa 1.0.1, sha256 %s..." % MLDSA_SHA256[:16]
+        else:
+            valid = p384_verify(raw_signature, signed_bytes, raw_key)
+            checked_by = "SHA-384; checked by this file's arithmetic"
+        if not valid:
+            v1_refuse("signature_invalid", "%s: the signature does not check out against the key file's public key."
+                      % shown_line)
+        verified.append(algorithm)
+        report.append("%s: VALID, %s (%s)" % (shown_line, V1_ALGORITHM_NAMES[algorithm], checked_by))
+
+    missing = [name for name in required if name not in verified]
+    if missing:
+        v1_refuse("required_line_missing", "the floor %s requires a line that verifies under a key the key file names "
+                  "for each of %s, and the record has none for %s." % (floor, ", ".join(required), ", ".join(missing)))
+
+    if "allow-classical-only" in opts:
+        report.append("--allow-classical-only lifts nothing for a record of version 1: the floor decides")
+    print("VERIFIED — a record of version 1 under the floor %s: %s signature%s valid.\n" % (
+        floor, " and ".join(V1_ALGORITHM_NAMES[name] for name in required), "s" if len(required) > 1 else ""))
+    for text in report:
+        print(text)
+    print()
+    for text in [PASS_LINE] + window_lines(signed, opts.get("at")):
+        print(text)
+    sys.exit(EXIT_VERIFIED)
+
+
 def main(argv):
     # The messages carry characters outside ASCII. Under an ASCII or Latin-1 stream a strict encoder
     # would raise in the middle of a verdict, so a verified receipt could end in a stack trace; the
@@ -1273,7 +1833,7 @@ def main(argv):
     index = 0
     while index < len(argv):
         flag = argv[index]
-        if flag in ("--receipt", "--registry", "--at") + CHECKPOINT_FLAGS:
+        if flag in ("--receipt", "--registry", "--at", "--floor", "--pq-required-from") + CHECKPOINT_FLAGS:
             if index + 1 >= len(argv):
                 die(EXIT_USAGE, "usage: %s requires a value" % flag)
             opts[flag[2:]] = argv[index + 1]
@@ -1292,6 +1852,9 @@ def main(argv):
     # WHAT A PASS SAYS: the time is judged as an argument, before anything is read. It changes no verdict.
     if "at" in opts and not window_instant(opts["at"]):
         die(EXIT_USAGE, "usage: --at takes one instant of the form YYYY-MM-DDTHH:MM:SSZ")
+    # THE CUTOVER INSTANT: judged as an argument, before anything is read, as --at is
+    if "pq-required-from" in opts and not window_instant(opts["pq-required-from"]):
+        die(EXIT_USAGE, "usage: --pq-required-from takes one instant of the form YYYY-MM-DDTHH:MM:SSZ")
 
     # DEFAULT DISTRUST. Without an independently supplied registry there is no basis to judge the
     # receipt, and taking the key from the bundle would be checking a signature against a key the
@@ -1329,6 +1892,13 @@ def main(argv):
 
     if not isinstance(receipt, dict):
         die(EXIT_USAGE, "the receipt must be a JSON object")
+
+    # RECORD VERSION 1: a receipt with a member signatures is judged by judge_v1, which exits
+    if "signatures" in receipt:
+        judge_v1(receipt, registry, checkpoint, opts)
+    if "floor" in opts:
+        die(EXIT_USAGE, "usage: --floor judges a record of version 1 (a receipt with a member signatures); this "
+            "receipt is of version 0")
 
     payload, signature, key_id = (
         member(receipt, "signed_payload"),
@@ -1660,8 +2230,28 @@ def main(argv):
             "not carry.",
             verdict_code="cosignature_stripped",
         )
-    if "allow-classical-only" not in opts and any(isinstance(e, dict) and member(e, "algorithm") == "mldsa87"
-                                                   for e in entries):
+    # THE CUTOVER INSTANT (above): from the relying party's instant on, a verified ML-DSA-87 signature is required,
+    # and no flag lifts that; before it, and with no instant, the receipt is judged as before
+    cutover = opts.get("pq-required-from", PQ_REQUIRED_FROM_DEFAULT)
+    pq_lines = []
+    if cutover is not None and occurred >= timestamp(cutover):
+        try:
+            reason, pq_line = v0_post_quantum(receipt, payload, expected_hash, metadata, entries, occurred)
+        except MldsaUnavailable as why:
+            die(EXIT_USAGE, "usage: the receipt's ML-DSA-87 co-signature was not checked: %s. Nothing was judged." % why,
+                verdict_code="mldsa87_unavailable_in_runtime")
+        if reason is not None:
+            die(
+                EXIT_NO_TRUST,
+                "TRUST NOT ESTABLISHED — the receipt says it was signed at %s, at or after %s, the instant from which a\n"
+                "verified ML-DSA-87 (FIPS 204) signature is required, and none is established: %s.\n\n"
+                "--allow-classical-only does not lift this: a record signed from that instant on carries a post-quantum\n"
+                "signature that verifies, or it is refused." % (member(signed, "occurred_at"), cutover, reason),
+                verdict_code="pq_missing",
+            )
+        pq_lines = [pq_line]
+    elif "allow-classical-only" not in opts and any(isinstance(e, dict) and member(e, "algorithm") == "mldsa87"
+                                                     for e in entries):
         die(
             EXIT_NO_TRUST,
             "TRUST NOT ESTABLISHED — the registry pins an ML-DSA-87 key, so a post-quantum signature over the receipt\n"
@@ -1689,6 +2279,9 @@ def main(argv):
             checkpoint_lines, judged = checkpoint_check(receipt, checkpoint)
         except CheckpointUsage as error:
             die(EXIT_USAGE, "usage: %s" % error)
+        except MldsaUnavailable as why:
+            die(EXIT_USAGE, "usage: the log checkpoint's ML-DSA-87 signature was not checked: %s. Nothing was judged."
+                % why, verdict_code="mldsa87_unavailable_in_runtime")
         except CheckpointRefused as refusal:
             die(
                 EXIT_NO_TRUST,
@@ -1714,7 +2307,7 @@ def main(argv):
         "not invalidate receipts already issued; only new signing stops.\n\n"
         "%s" % (key_id, status, note)
     )
-    for line in checkpoint_lines:
+    for line in pq_lines + checkpoint_lines:
         print(line)
     print()
     for line in [PASS_LINE] + window_lines(signed, opts.get("at")):

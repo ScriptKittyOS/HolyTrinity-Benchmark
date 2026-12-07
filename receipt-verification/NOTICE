@@ -5,3 +5,6 @@ Licensed under the Apache License, Version 2.0 (the "License"); see the file LIC
 This licence covers the contents of receipt-verification/ from release r5 on. Releases r1 to r4 remain as
 they were published. The rest of this repository keeps its own licence (the LICENSE file at the
 repository root).
+
+From release r7 on, receipt-verification/verifier/vendor/mldsa.py is a third-party file that keeps its own
+licence, CC0-1.0 OR 0BSD (verifier/vendor/LICENSE.mldsa); verifier/vendor/VENDORED.md says where it comes from.

@@ -720,3 +720,75 @@ not answer true) and again at the signature's verify, and in either case answers
 `verdict_code: ed25519_unavailable_in_runtime`: nothing was judged. No exit was added (`0 1 2 5 6` stand). The message
 names `verify_receipt.py`, which uses the Python standard library only and is not affected. `verify_receipt.py` never
 answers this code. The upstream report: https://github.com/erlang/otp/issues/12305.
+
+## The cutover instant (added 2026-12-03)
+
+`--pq-required-from TIME` (one instant, `YYYY-MM-DDTHH:MM:SSZ`, judged as `--at` is: any other value, or none after the
+flag, exits `2`) is the relying party's instant from which a record of version 0 must carry a verified ML-DSA-87
+(FIPS 204) signature. Without it, and for a receipt whose signed `occurred_at` is before it, every row above holds
+unchanged. A receipt whose signed `occurred_at` is at or after it is judged by every check above first; then, in the
+place of the post-quantum expectation, it passes only when its co-signature is established, and is refused otherwise
+(exit `5`, `pq_missing`), whether or not `--allow-classical-only` is given:
+
+- a member `cosignature` (an object whose `signature`, `key_id`, `signed_payload` and `receipt_hash` are text) whose
+  `signed_payload` and `receipt_hash` are the receipt's own;
+- the signed `metadata.cosign` names its `key_id` with the status `"signed"`;
+- the registry names that `key_id` once, as an `mldsa87` entry, and every entry that holds its public key lets it
+  sign at `occurred_at` (status `active`, or `retired` with a `valid_to`; `valid_from <= occurred_at < valid_to`);
+- the key is 2,592 bytes, the signature canonical base64 of 4,627 bytes, and it verifies (the pure form, the empty
+  context) over the signed bytes.
+
+A pass prints one more line, after the note on the chain: the co-signature, valid under its `key_id`, and what checked
+it. When the signature is to be checked and cannot be (`verify_receipt.py` beside a `vendor/mldsa.py` that is absent or
+not the pinned file; `verify_receipt.exs` on an Erlang/OTP whose crypto has no ML-DSA-87), the answer is exit `2`,
+`verdict_code: mldsa87_unavailable_in_runtime`: nothing was judged. Both verifiers take the instant as `None`/`nil`
+when none is given: no cutover instant is built in; a relying party gives one with `--pq-required-from`.
+
+## Record version 1 (added 2026-12-03)
+
+A receipt with a member `signatures` is a record of version 1 (the record format specification, sections 3.5 and
+7.5): `{signed_payload, receipt_hash, signatures}`, `receipt_hash` the SHA-384 of the signed bytes (96 lower-case hex
+digits), each line `{key_id, algorithm, signature}`. A key file entry of version 1 carries `algorithm` (`mldsa87`
+or `ecdsa_p384`), `public_key` (canonical base64 of the raw key), `public_key_fingerprint` (the SHA-384 of the raw
+key, lower-case hex), `valid_from`, `sign_until`, `verify_until`, `status`, `status_changed_at` and `signer`. No row of
+"The table" is a record of version 1; the conformance corpus's classes `V1` and `CUT` are its rows, run through both
+verifiers. It is judged under the relying party's floor, `--floor`:
+
+| floor | the lines that decide | a pass |
+|---|---|---|
+| `nss` | ML-DSA-87 | one `mldsa87` line under a key the key file names verifies; an `ecdsa_p384` line is never looked at, whatever it holds |
+| `commercial` | ML-DSA-87 and ECDSA P-384 | an `mldsa87` line and an `ecdsa_p384` line, each under a key the key file names, both verify |
+
+The order of the checks; the first refusal is the verdict:
+
+| step | refusal | exit |
+|---|---|---|
+| the floor | none given: `floor_missing`; neither `nss` nor `commercial` (exactly): `floor_unknown` | `2` |
+| the envelope | `signed_payload` or `receipt_hash` not text, `signatures` not a list of objects whose `key_id`, `algorithm` and `signature` are text, or a member `signature` or `key_id` of version 0 beside them: `envelope_malformed` | `1` |
+| the receipt hash | not the SHA-384 of the signed bytes: `receipt_hash_mismatch` | `1` |
+| the key file | `entries` not a list: `registry_missing_key` | `5` |
+| each line, in the order of the envelope | a `key_id` that is the empty text (it names no key, as for version 0), or one the key file does not name: the line is not looked at | |
+| | a `key_id` it names twice: `registry_duplicate_key` | `5` |
+| | an algorithm the verifier does not know: `line_algorithm_unknown` | `5` |
+| | not its key's algorithm: `line_algorithm_mismatch` | `1` |
+| | a key of `ed25519`: `key_algorithm_not_v1` | `5` |
+| | an algorithm the floor does not name: the line is not looked at | |
+| | THE KEY RULE OF VERSION 1 over every entry that holds the key's public key, the first in this order: an algorithm that is not of version 1 `key_algorithm_not_v1`; status `revoked` or `compromised` `key_revoked`; a status that is not `active` or `retired`, or `retired` with no `sign_until`, `key_status_unusable`; `valid_from` not an instant, `sign_until` or `verify_until` not null and not an instant, `verify_until` without `sign_until`, or `verify_until` before `sign_until`, `key_window_unreadable`; the signed `occurred_at` not an instant `signed_instant_unreadable`; `occurred_at` before `valid_from` or at or after `sign_until` `key_not_valid_at_signing`; the instant of verification at or after `verify_until` `key_verification_ended` | `5` |
+| | the public key not canonical base64, or not of its algorithm's form (ML-DSA-87: 2,592 bytes; ECDSA P-384: the 97 bytes `0x04 \|\| X \|\| Y`, X and Y below p, a point of the curve): `public_key_malformed`; not hashing to its fingerprint: `key_fingerprint_mismatch` | `5` |
+| | THE KEY FILE IS ONE TRUST ROOT: every other entry of the key file is one the verifier reads, else the key file is refused as a whole, whatever that entry's status: `key_file_malformed`. An entry the verifier reads is an object whose `key_id`, `algorithm` and `public_key_fingerprint` are text (the `key_id` not the empty text), with a `public_key` in canonical base64 whose SHA-384 is the fingerprint, holding, for an algorithm the verifier knows, that algorithm's raw form of the key (`mldsa87`: 2,592 bytes; `ecdsa_p384`: the 97 bytes `0x04 \|\| X \|\| Y` of a point of the curve; `ed25519`: 32 bytes). An entry holding a key in another encoding (a compressed or hybrid point, a SubjectPublicKeyInfo) is refused this way, so it cannot stand beside the same key in its raw form unjudged; an entry of an algorithm the verifier does not know is read no further. An entry's status and window are the key rule's (above), for every entry that holds the public key of a line looked at | `5` |
+| | the signature not canonical base64 of its algorithm's form (ML-DSA-87: 4,627 bytes; ECDSA P-384: the 96 bytes `r \|\| s` with 1 <= r, s <= n - 1; DER is not the form): `signature_malformed` | `1` |
+| | signed bytes over 4,096 bytes: `signed_bytes_over_bound` | `1` |
+| | the signature does not verify (ML-DSA-87: the pure form, the empty context; ECDSA P-384 with SHA-384, `s` and `n - s` alike: there is no low-S rule): `signature_invalid` | `1` |
+| the floor's lines | an algorithm the floor names with no line that verified: `required_line_missing` | `5` |
+
+The instant of verification is `--at` when given, else the machine's clock, read once. `--allow-classical-only`
+changes no verdict of version 1 (a pass says so). Log checkpoint flags given with a record of version 1, and `--floor`
+given with one of version 0, exit `2`. When an ML-DSA-87 signature is to be checked and the runtime cannot check it
+(as in "The cutover instant"), the answer is exit `2`, `verdict_code: mldsa87_unavailable_in_runtime`.
+
+What checks each signature. `verify_receipt.py`: ML-DSA-87 by `vendor/mldsa.py` beside it (mldsa 1.0.1, loaded by its
+path and refused unless its SHA-256 is the pinned one), ECDSA P-384 by its own arithmetic (FIPS 186-5 section 6.4.2;
+held by the source tree's tests, not shipped with every copy of this file, to Wycheproof's and NIST CAVP's P-384
+vectors and to Erlang/OTP's `:crypto`).
+`verify_receipt.exs`: both by the runtime's `:crypto`, after the forms above are judged by the file itself, since
+OpenSSL takes forms version 1 does not (a compressed point, for one).

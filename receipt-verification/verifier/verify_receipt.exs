@@ -2,12 +2,35 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 Sudo Apt Holdings LLC (Script Kitty OS & Labs)
 #
-# verify_receipt.exs — check a Trinity authority receipt's Ed25519 signature.
+# verify_receipt.exs — check a Trinity authority receipt's Ed25519 signature, or a record of version 1's signatures.
 #
 #   elixir verify_receipt.exs --receipt RECEIPT.json --registry REGISTRY.json [--allow-classical-only] [--at TIME]
+#       [--pq-required-from TIME]
 #       [--checkpoint NOTE --inclusion-proof PROOF.json --witness-policy POLICY
 #        [--held-size N --held-root ROOT | --held-state FILE [--write-held-state]]
 #        [--consistency-proof PROOF.json] [--key-transition RECORD.json [--held-to-transition-proof PROOF.json]]]
+#   elixir verify_receipt.exs --receipt RECORD.json --registry KEYS.json --floor nss|commercial [--at TIME]
+#
+# RECORD VERSION 1. A receipt with a member signatures is a record of version 1 (the record format specification,
+# sections 3.5 and 7.5), judged under the relying party's floor (--floor): nss rests the verdict on an ML-DSA-87
+# (FIPS 204) line alone; commercial requires an ML-DSA-87 line and an ECDSA P-384 line, both of which must verify.
+# THE KEY FILE IS ONE TRUST ROOT here too: once a line's own entry has passed its checks, every other entry of the key
+# file must be one this file reads: an object whose key_id, algorithm and public_key_fingerprint are text, a public_key
+# in canonical base64 whose SHA-384 is the fingerprint, and, for an algorithm this file knows, that algorithm's raw form
+# of the key (mldsa87: 2,592 bytes; ecdsa_p384: the 97 bytes 0x04 || X || Y of a point of P-384; ed25519: 32 bytes).
+# Otherwise the key file is refused as a whole (key_file_malformed, exit 5): an entry holding a key in another encoding
+# (a compressed or hybrid point, a SubjectPublicKeyInfo) is not read, so it cannot stand beside the same key in its raw
+# form unjudged. An entry of an algorithm this file does not know is read no further. VERDICTS.md ("Record version 1")
+# states the order of the checks, every code and its exit; the code is judge_v1/4.
+# The ML-DSA-87 and ECDSA P-384 signatures are checked by this runtime's :crypto, after this file has judged their
+# forms and their keys' (OpenSSL takes forms version 1 does not). An Erlang/OTP whose crypto has no ML-DSA-87 (before
+# OTP 28 on OpenSSL 3.5) answers a verdict that rests on one exit 2, mldsa87_unavailable_in_runtime: nothing judged.
+#
+# THE CUTOVER INSTANT. --pq-required-from TIME is the relying party's instant from which a record of version 0 must
+# carry a verified ML-DSA-87 co-signature (VERDICTS.md, "The cutover instant"): one signed at or after it is refused
+# (pq_missing, exit 5) unless its co-signature verifies here, whatever --allow-classical-only says; before it, and with
+# no instant, a record of version 0 is judged exactly as before. @pq_required_from_default is nil: no cutover instant
+# is built in; a relying party gives one with --pq-required-from.
 #
 # LOG CHECKPOINTS. With --checkpoint, a receipt that VERIFIED is also checked against a checkpoint of the
 # evaluation environment's transparency log (the module LogCheckpoint in verify_receipt_checkpoint.exs,
@@ -317,6 +340,45 @@ defmodule VerifyReceipt do
   @max_integer 9_007_199_254_740_991
 
   @statuses ~w(example active retired compromised)
+
+  # THE CUTOVER INSTANT taken when the relying party gives none: nil. No cutover instant is built in; a relying party
+  # gives one with --pq-required-from
+  @pq_required_from_default nil
+  # FIPS 204 Table 2: the raw public key and the signature of ML-DSA-87
+  @mldsa87_public_bytes 2592
+  @mldsa87_signature_bytes 4627
+  # P-384 of SP 800-186 section 3.2.1.4: the prime p, the order n of the group, and b of y^2 = x^3 - 3x + b
+  @p384_p 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFEFFFFFFFF0000000000000000FFFFFFFF
+  @p384_n 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFC7634D81F4372DDF581A0DB248B0A77AECEC196ACCC52973
+  @p384_b 0xB3312FA7E23EE7E4988E056BE3F82D19181D9C6EFE8141120314088F5013875AC656398D8A2ED19D2A85C8EDD3EC2AEF
+  # RECORD VERSION 1: the floors (the algorithms whose lines decide, each of which must have a line that verifies), the
+  # algorithms of version 1, the ones this file knows (an ed25519 line is known, and refused by its key's algorithm),
+  # a line's members, the members of version 0 a record of version 1 does not carry, the bound on its signed bytes,
+  # the key rule's codes in their order, the names a pass prints, and the exits of the codes that are not 5
+  @floors %{"nss" => ["mldsa87"], "commercial" => ["mldsa87", "ecdsa_p384"]}
+  @v1_algorithms ["mldsa87", "ecdsa_p384"]
+  @v1_known ["mldsa87", "ecdsa_p384", "ed25519"]
+  @v1_line ~w(key_id algorithm signature)
+  @v1_v0_members ~w(signature key_id)
+  @v1_signed_bytes_bound 4096
+  @v1_key_rule ~w(key_algorithm_not_v1 key_revoked key_status_unusable key_window_unreadable signed_instant_unreadable key_not_valid_at_signing key_verification_ended)
+  @v1_names %{"mldsa87" => "ML-DSA-87 (FIPS 204)", "ecdsa_p384" => "ECDSA P-384 (FIPS 186-5, SHA-384)"}
+  @v1_raw_forms %{
+    "mldsa87" => "2,592 bytes",
+    "ecdsa_p384" => "the 97 bytes 0x04 || X || Y of a point of P-384",
+    "ed25519" => "32 bytes"
+  }
+  @v1_exits %{
+    "floor_missing" => 2,
+    "floor_unknown" => 2,
+    "mldsa87_unavailable_in_runtime" => 2,
+    "envelope_malformed" => 1,
+    "receipt_hash_mismatch" => 1,
+    "line_algorithm_mismatch" => 1,
+    "signature_malformed" => 1,
+    "signed_bytes_over_bound" => 1,
+    "signature_invalid" => 1
+  }
   # LogCheckpoint.flags/0's list (verify_receipt_checkpoint.exs), which a test compares with this one
   @checkpoint_flags ~w(--checkpoint --inclusion-proof --witness-policy --held-size --held-root --consistency-proof --key-transition --held-state --held-to-transition-proof)
   @envelope ~w(signature key_id signed_payload receipt_hash)
@@ -353,10 +415,11 @@ defmodule VerifyReceipt do
 
   # Scanned explicitly rather than chunked, so `--receipt` with no value after it is a USAGE error
   # and never a silently dropped flag that changes the verdict.
-  defp parse([flag], _opts) when flag in ["--receipt", "--registry", "--at"],
+  defp parse([flag], _opts) when flag in ["--receipt", "--registry", "--at", "--floor", "--pq-required-from"],
     do: {:error, "usage: #{flag} requires a value"}
 
-  defp parse([flag, value | rest], opts) when flag in ["--receipt", "--registry", "--at"],
+  defp parse([flag, value | rest], opts)
+       when flag in ["--receipt", "--registry", "--at", "--floor", "--pq-required-from"],
     do: parse(rest, Map.put(opts, flag, value))
 
   # the log checkpoint's flags (CHECKPOINTS.md): each takes a value, but --write-held-state
@@ -382,6 +445,10 @@ defmodule VerifyReceipt do
       # WHAT A PASS SAYS: the time is judged as an argument, before anything is read. It changes no verdict.
       Map.has_key?(opts, "--at") and is_nil(timestamp(opts["--at"])) ->
         {:error, "usage: --at takes one instant of the form YYYY-MM-DDTHH:MM:SSZ"}
+
+      # THE CUTOVER INSTANT: judged as an argument, before anything is read, as --at is
+      Map.has_key?(opts, "--pq-required-from") and is_nil(timestamp(opts["--pq-required-from"])) ->
+        {:error, "usage: --pq-required-from takes one instant of the form YYYY-MM-DDTHH:MM:SSZ"}
 
       # DEFAULT DISTRUST. Absent an independently supplied registry there is no basis to judge the
       # receipt, and inventing one from the bundle is the failure this scheme exists to remove.
@@ -438,6 +505,16 @@ defmodule VerifyReceipt do
   defp verify(receipt, registry, checkpoint, opts) when is_map(receipt) do
     at = opts["--at"]
 
+    # RECORD VERSION 1: a receipt with a member signatures is judged by judge_v1/4, which halts
+    if Map.has_key?(receipt, "signatures"), do: judge_v1(receipt, registry, checkpoint, opts)
+
+    if Map.has_key?(opts, "--floor") do
+      fail(
+        @exit_usage,
+        "usage: --floor judges a record of version 1 (a receipt with a member signatures); this receipt is of version 0"
+      )
+    end
+
     payload = member(receipt, "signed_payload")
     signature = member(receipt, "signature")
     key_id = member(receipt, "key_id")
@@ -492,9 +569,10 @@ defmodule VerifyReceipt do
     check_window(occurred, valid_from, valid_to, key_id, entry, signed)
 
     check_stripped(receipt, metadata)
-    if not Map.has_key?(opts, "--allow-classical-only"), do: check_pq_expected(registry)
+    # POST-QUANTUM BY POLICY, and from the cutover instant on a verified co-signature (post_quantum/6)
+    pq_lines = post_quantum(receipt, payload, registry, metadata, occurred, opts)
 
-    verified(key_id, entry, signed, log_checkpoint(receipt, checkpoint, key_id), at)
+    verified(key_id, entry, signed, pq_lines ++ log_checkpoint(receipt, checkpoint, key_id), at)
   end
 
   defp verify(_receipt, _registry, _checkpoint, _opts),
@@ -685,15 +763,555 @@ defmodule VerifyReceipt do
       end
 
     if Enum.any?(entries, &(is_map(&1) and member(&1, "algorithm") == "mldsa87")) do
-      fail(@exit_no_trust, """
-      TRUST NOT ESTABLISHED — the registry pins an ML-DSA-87 key, so a post-quantum signature over the receipt
-      is expected, and this verifier checks no ML-DSA-87 signature (verify_offline.py does).
+      pq_missing("""
+      the registry pins an ML-DSA-87 key, so a post-quantum signature over the receipt
+      is expected, and this verifier checks no ML-DSA-87 signature before the cutover instant (verify_offline.py does).
 
       --allow-classical-only accepts the Ed25519 signature alone under this registry.
-
-      verdict_code: pq_missing
       """)
     end
+  end
+
+  # the one pq_missing site: the expectation (check_pq_expected/1) and the cutover instant (post_quantum/6)
+  defp pq_missing(text) do
+    fail(@exit_no_trust, """
+    TRUST NOT ESTABLISHED — #{String.trim_trailing(text)}
+
+    verdict_code: pq_missing
+    """)
+  end
+
+  # --- THE CUTOVER INSTANT (the header; VERDICTS.md, "The cutover instant") -----------------------------------------
+  # From the relying party's instant on (--pq-required-from), a record of version 0 carries a verified ML-DSA-87
+  # co-signature or is refused (pq_missing), and --allow-classical-only does not lift that; before it, and with no
+  # instant, the receipt is judged as before. Answers the lines a pass prints about it.
+  defp post_quantum(receipt, payload, registry, metadata, occurred, opts) do
+    cutover = Map.get(opts, "--pq-required-from", @pq_required_from_default)
+
+    cond do
+      not is_nil(cutover) and occurred >= cutover ->
+        case v0_post_quantum(receipt, payload, entries_of(registry), metadata, occurred) do
+          {:ok, line} ->
+            [line]
+
+          :unavailable ->
+            fail(@exit_usage, """
+            usage: the receipt's ML-DSA-87 co-signature was not checked: #{mldsa87_unavailable_reason()}. Nothing was judged.
+
+            verdict_code: mldsa87_unavailable_in_runtime
+            """)
+
+          {:refused, reason} ->
+            pq_missing("""
+            the receipt says it was signed at #{occurred}, at or after #{cutover}, the instant from which a
+            verified ML-DSA-87 (FIPS 204) signature is required, and none is established: #{reason}.
+
+            --allow-classical-only does not lift this: a record signed from that instant on carries a post-quantum
+            signature that verifies, or it is refused.
+            """)
+        end
+
+      not Map.has_key?(opts, "--allow-classical-only") ->
+        check_pq_expected(registry)
+        []
+
+      true ->
+        []
+    end
+  end
+
+  defp entries_of(registry) do
+    case member(registry, "entries") do
+      list when is_list(list) -> list
+      _absent_null_or_other -> []
+    end
+  end
+
+  # verify_receipt.py's v0_post_quantum, check for check: {:ok, line}, {:refused, reason in words} or :unavailable
+  defp v0_post_quantum(receipt, payload, entries, metadata, occurred) do
+    cosignature = member(receipt, "cosignature")
+    cosign = Map.get(metadata, "cosign")
+    key_id = member(cosignature, "key_id")
+    named = Enum.filter(entries, &(member(&1, "key_id") == key_id))
+
+    cond do
+      not carries_cosignature?(receipt) ->
+        {:refused, "the receipt carries no co-signature"}
+
+      member(cosignature, "signed_payload") != payload or
+          member(cosignature, "receipt_hash") != member(receipt, "receipt_hash") ->
+        {:refused, "its co-signature does not cover the receipt's own signed_payload and receipt_hash"}
+
+      member(cosign, "status") != "signed" or member(cosign, "key_id") != key_id ->
+        {:refused,
+         "the signed metadata.cosign does not name the co-signature's key_id with the status \"signed\""}
+
+      length(named) != 1 or member(hd(named), "algorithm") != "mldsa87" ->
+        {:refused,
+         "the registry does not name the co-signature's key_id #{String.slice(inspect(key_id), 0, 128)} once as an mldsa87 entry"}
+
+      true ->
+        raw_key = decode64(member(hd(named), "public_key"))
+        group = Enum.filter(entries, &(is_map(&1) and decode64(member(&1, "public_key")) == raw_key))
+
+        case Enum.find_value(group, &cosigning_fault(&1, occurred)) do
+          nil -> v0_cosignature_check(raw_key, decode64(member(cosignature, "signature")), payload, key_id)
+          reason -> {:refused, reason}
+        end
+    end
+  end
+
+  defp cosigning_fault(entry, occurred) do
+    status = member(entry, "status")
+    valid_to = member(entry, "valid_to")
+    open? = valid_to in [nil, :null]
+
+    cond do
+      status not in ["active", "retired"] or (status == "retired" and open?) ->
+        "an entry of the co-signing key carries the status #{String.slice(inspect(status), 0, 64)}"
+
+      occurred < timestamp(member(entry, "valid_from")) or (not open? and occurred >= timestamp(valid_to)) ->
+        "the receipt was signed outside the co-signing key's window"
+
+      true ->
+        nil
+    end
+  end
+
+  defp v0_cosignature_check({:ok, raw_key}, {:ok, signature}, payload, key_id)
+       when byte_size(raw_key) == @mldsa87_public_bytes and byte_size(signature) == @mldsa87_signature_bytes do
+    case mldsa87_verify(signature, payload, raw_key) do
+      :unavailable ->
+        :unavailable
+
+      true ->
+        {:ok,
+         "ML-DSA-87 (FIPS 204) co-signature: valid under key_id #{String.slice(inspect(key_id), 0, 128)} (pure, empty context; checked by this runtime's crypto, #{otp_crypto()})"}
+
+      false ->
+        {:refused, "the ML-DSA-87 co-signature does not verify under key_id #{String.slice(inspect(key_id), 0, 128)}"}
+    end
+  end
+
+  defp v0_cosignature_check(_key, _signature, _payload, _key_id),
+    do: {:refused, "the co-signature is not an ML-DSA-87 signature of its size under a key of its size"}
+
+  # --- ML-DSA-87 and ECDSA P-384: THE RUNTIME'S (the header) --------------------------------------------------------
+  # ML-DSA-87 (FIPS 204, the pure form with the empty context) is checked by this runtime's crypto when it has it
+  # (OTP 28 on OpenSSL 3.5 or later): true, false, or :unavailable when it does not (nothing is judged then).
+  defp mldsa87_verify(signature, message, public_key) do
+    if :mldsa87 in :crypto.supports(:public_keys),
+      do: :crypto.verify(:mldsa87, :none, message, signature, public_key) == true,
+      else: :unavailable
+  end
+
+  defp mldsa87_unavailable_reason,
+    do: "this runtime's crypto (#{otp_crypto()}) has no ML-DSA-87; verify_receipt.py beside this file checks it"
+
+  defp otp_crypto do
+    case :crypto.info_lib() do
+      [{_name, _number, text} | _] -> text
+      _other -> "Erlang/OTP crypto"
+    end
+  rescue
+    _ -> "Erlang/OTP crypto"
+  end
+
+  # THE FORMS of ECDSA P-384 (record format specification 7.5), judged here before the runtime is asked, because
+  # OpenSSL takes forms version 1 does not (a compressed point; a DER signature is its only form): a key is the 97
+  # bytes 0x04 || X || Y with X and Y below p and the point on y^2 = x^3 - 3x + b; a signature is the 96 bytes r || s,
+  # 1 <= r, s <= n - 1. There is no low-S rule.
+  defp p384_public_key?(<<4, x::unsigned-big-384, y::unsigned-big-384>>)
+       when x < @p384_p and y < @p384_p,
+       do: rem(y * y - (x * x * x - 3 * x + @p384_b), @p384_p) == 0
+
+  defp p384_public_key?(_other), do: false
+
+  defp p384_signature(<<r::unsigned-big-384, s::unsigned-big-384>>)
+       when r >= 1 and r < @p384_n and s >= 1 and s < @p384_n,
+       do: {r, s}
+
+  defp p384_signature(_other), do: nil
+
+  # FIPS 186-5 section 6.4.2 with SHA-384, by this runtime's crypto, the signature handed over in the DER form it reads
+  defp p384_verify({r, s}, message, public_key),
+    do: :crypto.verify(:ecdsa, :sha384, message, der_signature(r, s), [public_key, :secp384r1]) == true
+
+  defp der_signature(r, s) do
+    body = der_integer(r) <> der_integer(s)
+    <<0x30, byte_size(body), body::binary>>
+  end
+
+  defp der_integer(value) do
+    raw = :binary.encode_unsigned(value)
+    raw = if :binary.first(raw) >= 0x80, do: <<0, raw::binary>>, else: raw
+    <<0x02, byte_size(raw), raw::binary>>
+  end
+
+  # --- RECORD VERSION 1 (the header; VERDICTS.md, "Record version 1"; verify_receipt.py's judge_v1) -----------------
+  # The instant of verification: --at when given, else this machine's clock, read once (UTC).
+  defp v1_instant(opts) do
+    case opts["--at"] do
+      nil -> DateTime.utc_now() |> DateTime.truncate(:second) |> DateTime.to_iso8601()
+      at -> at
+    end
+  end
+
+  # nil when the entry lets its key sign the record at `occurred` and be verified at `instant`, else the first refusal
+  # in @v1_key_rule's order. A member written as null and an absent one are alike.
+  defp v1_key_standing(entry, occurred, instant) do
+    status = member(entry, "status")
+    sign_until = null_to_nil(member(entry, "sign_until"))
+    verify_until = null_to_nil(member(entry, "verify_until"))
+    valid_from = timestamp(member(entry, "valid_from"))
+    signs_until = if is_nil(sign_until), do: nil, else: timestamp(sign_until)
+    verifies_until = if is_nil(verify_until), do: nil, else: timestamp(verify_until)
+
+    cond do
+      member(entry, "algorithm") not in @v1_algorithms ->
+        "key_algorithm_not_v1"
+
+      status in ["compromised", "revoked"] ->
+        "key_revoked"
+
+      status not in ["active", "retired"] or (status == "retired" and is_nil(sign_until)) ->
+        "key_status_unusable"
+
+      is_nil(valid_from) or (not is_nil(sign_until) and is_nil(signs_until)) or
+        (not is_nil(verify_until) and is_nil(verifies_until)) or
+        (not is_nil(verify_until) and is_nil(sign_until)) or
+          (not is_nil(verifies_until) and verifies_until < signs_until) ->
+        "key_window_unreadable"
+
+      is_nil(occurred) ->
+        "signed_instant_unreadable"
+
+      occurred < valid_from or (not is_nil(signs_until) and occurred >= signs_until) ->
+        "key_not_valid_at_signing"
+
+      not is_nil(verifies_until) and instant >= verifies_until ->
+        "key_verification_ended"
+
+      true ->
+        nil
+    end
+  end
+
+  defp null_to_nil(:null), do: nil
+  defp null_to_nil(value), do: value
+
+  # Refuse a record of version 1: the exit is the code's (@v1_exits; every other code is a trust question, 5)
+  defp v1_refuse(code, message) do
+    exit_code = Map.get(@v1_exits, code, @exit_no_trust)
+
+    heading =
+      case exit_code do
+        @exit_usage -> "usage: "
+        @exit_invalid -> "SIGNATURE INVALID — "
+        @exit_no_trust -> "TRUST NOT ESTABLISHED — "
+      end
+
+    fail(exit_code, "#{heading}#{message}\n\nverdict_code: #{code}")
+  end
+
+  defp v1_envelope?(receipt, payload, receipt_hash, lines) do
+    is_binary(payload) and is_binary(receipt_hash) and is_list(lines) and
+      not Enum.any?(@v1_v0_members, &Map.has_key?(receipt, &1)) and
+      Enum.all?(lines, fn line -> is_map(line) and Enum.all?(@v1_line, &is_binary(member(line, &1))) end)
+  end
+
+  # Judge a record of version 1 and halt. The order is VERDICTS.md's ("Record version 1"), verify_receipt.py's: the
+  # floor; the envelope and its receipt hash; the key file's entries; each line in the order of the envelope (not
+  # named: not looked at; named twice; an algorithm this file does not know; not its key's algorithm; a key of another
+  # algorithm than version 1's; an algorithm the floor does not name: not looked at; the key rule; the public key, its
+  # fingerprint and its form; the signature's form; the bound on the signed bytes; the signature); then the lines the
+  # floor requires. The first refusal is the verdict.
+  defp judge_v1(receipt, registry, checkpoint, opts) do
+    if not is_nil(checkpoint) do
+      fail(@exit_usage, "usage: the log checkpoint is checked for a record of version 0 only; this record is of version 1")
+    end
+
+    floor = opts["--floor"]
+
+    cond do
+      is_nil(floor) ->
+        v1_refuse(
+          "floor_missing",
+          "a record of version 1 is judged under the floor the relying party gives, and none was given: --floor nss " <>
+            "(an ML-DSA-87 signature decides alone) or --floor commercial (an ML-DSA-87 and an ECDSA P-384 signature, " <>
+            "both of which must verify). Nothing was judged."
+        )
+
+      not Map.has_key?(@floors, floor) ->
+        v1_refuse("floor_unknown", "the floor #{String.slice(inspect(floor), 0, 64)} is neither nss nor commercial. Nothing was judged.")
+
+      true ->
+        :ok
+    end
+
+    payload = member(receipt, "signed_payload")
+    receipt_hash = member(receipt, "receipt_hash")
+    lines = member(receipt, "signatures")
+
+    if not v1_envelope?(receipt, payload, receipt_hash, lines) do
+      v1_refuse(
+        "envelope_malformed",
+        "the record of version 1 is not an envelope of signed_payload (text), receipt_hash (text) and signatures (a " <>
+          "list of lines, each an object whose key_id, algorithm and signature are text), with no member signature " <>
+          "or key_id of a record of version 0."
+      )
+    end
+
+    if Base.encode16(:crypto.hash(:sha384, payload), case: :lower) != receipt_hash do
+      v1_refuse("receipt_hash_mismatch", "the record's receipt_hash is not the SHA-384 of its signed bytes.")
+    end
+
+    entries =
+      case member(registry, "entries") do
+        list when is_list(list) -> list
+        _absent_null_or_other -> v1_refuse("registry_missing_key", "the key file carries no entries list.")
+      end
+
+    signed = signed_object(payload)
+    occurred = timestamp(member(signed, "occurred_at"))
+    instant = v1_instant(opts)
+    required = @floors[floor]
+
+    {verified, report} =
+      lines
+      |> Enum.with_index(1)
+      |> Enum.reduce({[], []}, fn {line, number}, {verified, report} ->
+        case v1_line(line, number, entries, floor, required, occurred, instant, payload) do
+          {:verified, algorithm, text} -> {[algorithm | verified], [text | report]}
+          {:not_looked_at, text} -> {verified, [text | report]}
+        end
+      end)
+
+    missing = Enum.reject(required, &(&1 in verified))
+
+    if missing != [] do
+      v1_refuse(
+        "required_line_missing",
+        "the floor #{floor} requires a line that verifies under a key the key file names for each of " <>
+          "#{Enum.join(required, ", ")}, and the record has none for #{Enum.join(missing, ", ")}."
+      )
+    end
+
+    report =
+      Enum.reverse(report) ++
+        if Map.has_key?(opts, "--allow-classical-only"),
+          do: ["--allow-classical-only lifts nothing for a record of version 1: the floor decides"],
+          else: []
+
+    names = Enum.map_join(required, " and ", &@v1_names[&1])
+    plural = if length(required) > 1, do: "s", else: ""
+    IO.puts("VERIFIED — a record of version 1 under the floor #{floor}: #{names} signature#{plural} valid.\n")
+    Enum.each(report, &IO.puts/1)
+    IO.puts("")
+    Enum.each([@pass_line | window_lines(signed, opts["--at"])], &IO.puts/1)
+    System.halt(@exit_verified)
+  end
+
+  defp v1_line(line, number, entries, floor, required, occurred, instant, payload) do
+    key_id = line["key_id"]
+    algorithm = line["algorithm"]
+
+    shown_line =
+      "line #{number} (key_id #{String.slice(inspect(key_id), 0, 128)}, #{String.slice(inspect(algorithm), 0, 64)})"
+
+    named = Enum.filter(entries, &(member(&1, "key_id") == key_id))
+
+    cond do
+      # A key_id that is the empty text names no key, whatever the key file holds under that text (as for version 0)
+      key_id == "" ->
+        {:not_looked_at, "#{shown_line}: not looked at: a key_id that is the empty text names no key"}
+
+      named == [] ->
+        {:not_looked_at, "#{shown_line}: not looked at: the key file does not name its key"}
+
+      length(named) > 1 ->
+        v1_refuse(
+          "registry_duplicate_key",
+          "the key file names key_id #{String.slice(inspect(key_id), 0, 128)} #{length(named)} times, so #{shown_line} has no one key."
+        )
+
+      algorithm not in @v1_known ->
+        v1_refuse(
+          "line_algorithm_unknown",
+          "#{shown_line} names an algorithm this verifier does not know, under a key the key file names."
+        )
+
+      algorithm != member(hd(named), "algorithm") ->
+        v1_refuse(
+          "line_algorithm_mismatch",
+          "#{shown_line} names an algorithm that is not its key's (#{String.slice(inspect(member(hd(named), "algorithm")), 0, 64)})."
+        )
+
+      algorithm not in @v1_algorithms ->
+        v1_refuse(
+          "key_algorithm_not_v1",
+          "#{shown_line} is under a key of the algorithm #{algorithm}, which signs no record of version 1."
+        )
+
+      algorithm not in required ->
+        {:not_looked_at, "#{shown_line}: not looked at: the floor #{floor} rests on #{Enum.join(required, " and ")}"}
+
+      true ->
+        v1_check_line(line, hd(named), shown_line, entries, occurred, instant, payload)
+    end
+  end
+
+  # nil when a key file entry of version 1 is one this file reads, else what fails, in words (verify_receipt.py's
+  # v1_entry_form_fault): an object whose key_id, algorithm and public_key_fingerprint are text (the key_id not the
+  # empty text, which names no key), whose public_key is canonical base64, whose fingerprint is the SHA-384 of those
+  # bytes (lower-case hex), and, for an algorithm this file knows, whose key is that algorithm's raw form. An entry of another algorithm is read no further. Its status and its
+  # window are the key rule's, for every entry that holds the public key of a line looked at.
+  defp v1_entry_form_fault(item) when is_map(item) do
+    cond do
+      not Enum.all?(~w(key_id algorithm public_key_fingerprint), &is_binary(member(item, &1))) ->
+        "has no key_id, algorithm or public_key_fingerprint that is text"
+
+      member(item, "key_id") == "" ->
+        "has a key_id that is the empty text, which names no key"
+
+      true ->
+        case decode64(member(item, "public_key")) do
+          :error ->
+            "has no public_key that is canonical base64"
+
+          {:ok, raw} ->
+            algorithm = member(item, "algorithm")
+
+            cond do
+              member(item, "public_key_fingerprint") != Base.encode16(:crypto.hash(:sha384, raw), case: :lower) ->
+                "does not hash to its own public_key_fingerprint (the SHA-384 of its public_key, lower-case hex)"
+
+              not v1_raw_form?(algorithm, raw) ->
+                "does not hold the raw form of an #{algorithm} key (#{@v1_raw_forms[algorithm]})"
+
+              true ->
+                nil
+            end
+        end
+    end
+  end
+
+  defp v1_entry_form_fault(_not_an_object), do: "is not an object"
+
+  # the raw form of a key of each algorithm this file knows; an algorithm it does not know is read no further
+  defp v1_raw_form?("mldsa87", raw), do: byte_size(raw) == @mldsa87_public_bytes
+  defp v1_raw_form?("ecdsa_p384", raw), do: p384_public_key?(raw)
+  defp v1_raw_form?("ed25519", raw), do: byte_size(raw) == 32
+  defp v1_raw_form?(_unknown, _raw), do: true
+
+  defp v1_check_line(line, entry, shown_line, entries, occurred, instant, payload) do
+    algorithm = line["algorithm"]
+    raw_key = decode64(member(entry, "public_key"))
+
+    group =
+      [entry] ++
+        Enum.filter(entries, fn other ->
+          is_map(other) and other !== entry and raw_key != :error and decode64(member(other, "public_key")) == raw_key
+        end)
+
+    reasons = group |> Enum.map(&v1_key_standing(&1, occurred, instant)) |> Enum.reject(&is_nil/1)
+
+    if reasons != [] do
+      reason = Enum.min_by(reasons, &Enum.find_index(@v1_key_rule, fn code -> code == &1 end))
+      v1_refuse(reason, "#{shown_line}: the key rule of version 1 refuses its key (#{reason}).")
+    end
+
+    raw_key =
+      case raw_key do
+        {:ok, raw} -> raw
+        :error -> v1_refuse("public_key_malformed", "#{shown_line}: the key's public_key is not canonical base64.")
+      end
+
+    if member(entry, "public_key_fingerprint") != Base.encode16(:crypto.hash(:sha384, raw_key), case: :lower) do
+      v1_refuse(
+        "key_fingerprint_mismatch",
+        "#{shown_line}: the key's public_key does not hash to its public_key_fingerprint (the SHA-384 of the raw key, lower-case hex)."
+      )
+    end
+
+    key_ok? =
+      if algorithm == "mldsa87",
+        do: byte_size(raw_key) == @mldsa87_public_bytes,
+        else: p384_public_key?(raw_key)
+
+    if not key_ok? do
+      v1_refuse(
+        "public_key_malformed",
+        "#{shown_line}: the key's public_key is not the raw form of #{algorithm} (" <>
+          if(algorithm == "mldsa87",
+            do: "2,592 bytes",
+            else: "97 bytes 0x04 || X || Y, X and Y below p, a point on P-384"
+          ) <> ")."
+      )
+    end
+
+    # THE KEY FILE IS ONE TRUST ROOT (the header): every other entry is one this file reads, or the file is not used
+    entries
+    |> Enum.with_index()
+    |> Enum.each(fn {other, index} ->
+      fault = if other === entry, do: nil, else: v1_entry_form_fault(other)
+
+      if fault do
+        v1_refuse(
+          "key_file_malformed",
+          "#{shown_line}: the key file's entry #{index} (key_id #{shown_id(other)}) #{fault}, so the key file is " <>
+            "refused as a whole: no entry is dropped in silence."
+        )
+      end
+    end)
+
+    signature =
+      case {algorithm, decode64(line["signature"])} do
+        {"mldsa87", {:ok, raw}} when byte_size(raw) == @mldsa87_signature_bytes -> raw
+        {"ecdsa_p384", {:ok, raw}} -> p384_signature(raw)
+        _otherwise -> nil
+      end
+
+    if is_nil(signature) do
+      v1_refuse(
+        "signature_malformed",
+        "#{shown_line}: the signature is not the form of #{algorithm} (" <>
+          if(algorithm == "mldsa87",
+            do: "canonical base64 of 4,627 bytes",
+            else: "canonical base64 of the 96 bytes r || s, 1 <= r, s <= n - 1; a DER signature is not one"
+          ) <> ")."
+      )
+    end
+
+    if byte_size(payload) > @v1_signed_bytes_bound do
+      v1_refuse(
+        "signed_bytes_over_bound",
+        "#{shown_line}: the signed bytes are #{byte_size(payload)} bytes; a record of version 1 signs at most #{@v1_signed_bytes_bound}."
+      )
+    end
+
+    {valid, checked_by} =
+      if algorithm == "mldsa87" do
+        case mldsa87_verify(signature, payload, raw_key) do
+          :unavailable ->
+            v1_refuse(
+              "mldsa87_unavailable_in_runtime",
+              "#{shown_line}: the ML-DSA-87 signature was not checked: #{mldsa87_unavailable_reason()}. Nothing was judged."
+            )
+
+          answer ->
+            {answer, "pure, empty context; checked by this runtime's crypto, #{otp_crypto()}"}
+        end
+      else
+        {p384_verify(signature, payload, raw_key),
+         "SHA-384; the forms checked by this file, the arithmetic by this runtime's crypto, #{otp_crypto()}"}
+      end
+
+    if not valid do
+      v1_refuse("signature_invalid", "#{shown_line}: the signature does not check out against the key file's public key.")
+    end
+
+    {:verified, algorithm, "#{shown_line}: VALID, #{@v1_names[algorithm]} (#{checked_by})"}
   end
 
   defp log_checkpoint(_receipt, nil, _key_id), do: []
@@ -709,6 +1327,13 @@ defmodule VerifyReceipt do
 
       {:usage, message} ->
         fail(@exit_usage, "usage: " <> message)
+
+      {:mldsa87_unavailable} ->
+        fail(@exit_usage, """
+        usage: the log checkpoint's ML-DSA-87 signature was not checked: #{mldsa87_unavailable_reason()}. Nothing was judged.
+
+        verdict_code: mldsa87_unavailable_in_runtime
+        """)
 
       {:refused, code, message} ->
         fail(

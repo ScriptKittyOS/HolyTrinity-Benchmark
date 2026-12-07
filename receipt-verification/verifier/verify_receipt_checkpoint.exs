@@ -25,6 +25,14 @@
 # the endorsed root (else checkpoint_split_view_at_held_size). Every refusal exits 5. An ML-DSA-44 (type 0x06) witness key is
 # refused by name: this file computes Ed25519 only.
 #
+# LOG VERSION 1 (CHECKPOINTS.md, "Log version 1"; the record format specification, section 8.6), as in
+# verify_receipt.py: a checkpoint whose root line is the base64 of 48 bytes is one of log version 1, three lines
+# signed by a log key of type 0xff || "requisition.lab.log.checkpoint.v1/mldsa87" (ML-DSA-87, checked by this
+# runtime's crypto when it has it; when it does not, nothing is judged: exit 2, mldsa87_unavailable_in_runtime).
+# Against it the log keys are the policy's keys of version 1, the proofs and the held root are those of the SHA-384
+# tree, and a key change is the log's object of eight members that the old key endorsed AND the new key confirmed.
+# Against a checkpoint of version 0 nothing changes. A held root of the other tree's length is a usage error.
+#
 # Presence is the flag's and the member's, never the value's: a file given to a flag is given whatever JSON value it
 # holds (false, null, 0, "" or [] is judged as a proof or a key-transition record of the wrong form), and a member
 # written as null is present (a proof's hash is absent or "sha256"; its leaf_hash, where written, must be the receipt's
@@ -35,6 +43,12 @@ defmodule LogCheckpoint do
   @flags ~w(--checkpoint --inclusion-proof --witness-policy --held-size --held-root --consistency-proof --key-transition --held-state --held-to-transition-proof)
   @leaf_tag "requisition.lab.log.leaf.v1\n"
   @transition_type "requisition.lab.log.key_transition.v0"
+  @v1_type <<0xFF>> <> "requisition.lab.log.checkpoint.v1/mldsa87"
+  @transition_type_v1 "requisition.lab.log.key_transition.v1"
+  @transition_v1_members Enum.sort(~w(type origin previous_checkpoint_size previous_checkpoint_root_sha384
+                                      previous_public_key new_public_key endorsement confirmation))
+  # the tree of each log version: the length of a root and the name a proof gives it; the kind of its log keys
+  @trees %{sha256: {32, "SHA-256", :ed25519}, sha384: {48, "SHA-384", :mldsa87_v1}}
   @decimal ~r/\A(0|[1-9][0-9]{0,17})\z/
   @threshold ~r/\A[1-9][0-9]{0,17}\z/
   @hex4 ~r/\A[0-9a-f]{8}\z/
@@ -56,8 +70,17 @@ defmodule LogCheckpoint do
 
   defp b64(_value), do: nil
 
-  defp h(data), do: :crypto.hash(:sha256, data)
-  defp node_hash(left, right), do: h(<<1>> <> left <> right)
+  defp h(data, tree \\ :sha256), do: :crypto.hash(tree, data)
+  defp node_hash(left, right, tree), do: h(<<1>> <> left <> right, tree)
+
+  # ML-DSA-87 by this runtime's crypto (OTP 28 on OpenSSL 3.5 or later); when it has none nothing is judged
+  defp mldsa87_verify(signature, message, public) do
+    if :mldsa87 in :crypto.supports(:public_keys),
+      do: :crypto.verify(:mldsa87, :none, message, signature, public) == true,
+      else: throw({:mldsa87_unavailable})
+  rescue
+    _ -> false
+  end
 
   def key_id(name, type, public), do: binary_part(h(name <> "\n" <> type <> public), 0, 4)
 
@@ -66,7 +89,8 @@ defmodule LogCheckpoint do
          true <- Regex.match?(@hex4, hex),
          blob when is_binary(blob) <- b64(encoded),
          {:ok, kind} <- kind(blob),
-         <<type::binary-size(1), public::binary>> = blob,
+         type_size = if(kind == :mldsa87_v1, do: byte_size(@v1_type), else: 1),
+         <<type::binary-size(type_size), public::binary>> = blob,
          {:ok, id} = Base.decode16(hex, case: :lower),
          true <- key_id(name, type, public) == id do
       %{name: name, id: id, kind: kind, public: public}
@@ -78,6 +102,7 @@ defmodule LogCheckpoint do
   defp kind(<<1, _::binary-size(32)>>), do: {:ok, :ed25519}
   defp kind(<<4, _::binary-size(32)>>), do: {:ok, :cosig_ed25519}
   defp kind(<<6, _::binary-size(1312)>>), do: {:ok, :cosig_mldsa44}
+  defp kind(<<@v1_type::binary, _::binary-size(2592)>>), do: {:ok, :mldsa87_v1}
   defp kind(_blob), do: :error
 
   # ------------------------------------------------------------------ the policy
@@ -167,8 +192,8 @@ defmodule LogCheckpoint do
 
   defp policy_line(["log", text], n, acc) do
     case vkey(text) do
-      %{kind: :ed25519} = key -> %{one_key(acc, key, n) | logs: acc.logs ++ [key]}
-      _ -> usage("the witness policy, line #{n}: not an Ed25519 log vkey")
+      %{kind: kind} = key when kind in [:ed25519, :mldsa87_v1] -> %{one_key(acc, key, n) | logs: acc.logs ++ [key]}
+      _ -> usage("the witness policy, line #{n}: not a log vkey of log version 0 (Ed25519) or 1 (ML-DSA-87)")
     end
   end
 
@@ -290,12 +315,59 @@ defmodule LogCheckpoint do
       do: malformed.("the text is not origin, decimal size, root")
 
     root = b64(Enum.at(rows, 2))
-    if not (is_binary(root) and byte_size(root) == 32), do: malformed.("the root line is not a base64 SHA-256 hash")
 
-    %{text: text, origin: hd(rows), size: String.to_integer(Enum.at(rows, 1)), root: root, signatures: signatures}
+    if not (is_binary(root) and byte_size(root) in [32, 48]),
+      do: malformed.("the root line is not a base64 SHA-256 or SHA-384 hash")
+
+    if byte_size(root) == 48 and length(rows) != 3,
+      do: malformed.("a checkpoint of log version 1 has exactly three lines")
+
+    %{
+      text: text,
+      origin: hd(rows),
+      size: String.to_integer(Enum.at(rows, 1)),
+      root: root,
+      signatures: signatures,
+      tree: if(byte_size(root) == 32, do: :sha256, else: :sha384)
+    }
   end
 
   # ------------------------------------------------------------------ the key transition
+
+  def transition(%{"type" => @transition_type_v1} = record, origin, logs, _decode) do
+    unendorsed = fn why -> refuse("checkpoint_transition_unendorsed", why) end
+
+    {previous, new, endorsement, confirmation, size, root, point} =
+      with true <- Enum.sort(Map.keys(record)) == @transition_v1_members,
+           ^origin <- record["origin"],
+           previous when is_binary(previous) and byte_size(previous) == 2592 <- b64(record["previous_public_key"]),
+           new when is_binary(new) and byte_size(new) == 2592 and new != previous <- b64(record["new_public_key"]),
+           endorsement when is_binary(endorsement) <- b64(record["endorsement"]),
+           confirmation when is_binary(confirmation) <- b64(record["confirmation"]),
+           size when is_integer(size) and size >= 0 <- record["previous_checkpoint_size"],
+           root when is_binary(root) <- record["previous_checkpoint_root_sha384"],
+           point when is_binary(point) and byte_size(point) == 48 <- b64(root) do
+        {previous, new, endorsement, confirmation, size, root, point}
+      else
+        _ -> unendorsed.("the key change of log version 1 does not name this log's origin, two keys and both signatures")
+      end
+
+    fingerprint = &Base.encode16(:crypto.hash(:sha384, &1), case: :lower)
+
+    message =
+      <<0>> <>
+        "#{@transition_type_v1}\n#{origin}\n#{size}\n#{root}\n#{fingerprint.(previous)}\n#{fingerprint.(new)}\n"
+
+    old = Enum.find(logs, &(&1.kind == :mldsa87_v1 and &1.public == previous and &1.name == origin))
+
+    if old == nil or not mldsa87_verify(endorsement, message, previous),
+      do: unendorsed.("the key change is not endorsed by a log key of log version 1 the witness policy names")
+
+    if not mldsa87_verify(confirmation, message, new),
+      do: unendorsed.("the key change is not confirmed by the new key it names")
+
+    {old, %{name: origin, id: key_id(origin, @v1_type, new), kind: :mldsa87_v1, public: new, size: size, root: point}}
+  end
 
   def transition(record, origin, logs, decode) do
     unendorsed = fn why -> refuse("checkpoint_transition_unendorsed", why) end
@@ -355,9 +427,11 @@ defmodule LogCheckpoint do
             <<_::binary-size(4), rest::binary>> = raw
 
             ok =
-              if key.kind == :ed25519,
-                do: Ed25519Strict.verify(rest, note.text, key.public),
-                else: cosignature_ok?(key, note.text, raw)
+              case key.kind do
+                :ed25519 -> Ed25519Strict.verify(rest, note.text, key.public)
+                :mldsa87_v1 -> mldsa87_verify(rest, note.text, key.public)
+                _witness -> cosignature_ok?(key, note.text, raw)
+              end
 
             if not ok,
               do: refuse("checkpoint_signature_invalid", "the line of #{name} (key #{Base.encode16(binary_part(raw, 0, 4), case: :lower)}) does not verify")
@@ -368,13 +442,20 @@ defmodule LogCheckpoint do
 
     if verified == [], do: refuse("checkpoint_no_trusted_signature", "no line of the checkpoint is by a key the witness policy names")
 
+    if logs == [],
+      do:
+        refuse(
+          "checkpoint_no_trusted_signature",
+          "the witness policy names no log key of log version #{if note.tree == :sha256, do: 0, else: 1}, the checkpoint's"
+        )
+
     if Enum.any?(logs, &(&1.name != note.origin)),
       do: refuse("checkpoint_origin_mismatch", "the checkpoint is for origin #{inspect(note.origin)}, not the log the witness policy names")
 
     if Enum.any?(logs, &(&1 not in verified)),
       do: refuse("checkpoint_no_trusted_signature", "the log key the witness policy names did not sign the checkpoint")
 
-    cosigners = Enum.filter(verified, &(&1.kind != :ed25519))
+    cosigners = Enum.filter(verified, &(&1.kind not in [:ed25519, :mldsa87_v1]))
 
     if policy.quorum != "none" and
          not satisfied?(policy, policy.quorum, MapSet.new(cosigners, &{&1.name, &1.id})) do
@@ -409,10 +490,13 @@ defmodule LogCheckpoint do
       payload <> <<byte_size(signature)::16>> <> signature <> <<byte_size(cosignature)::16>> <> cosignature
   end
 
-  # a proof's hash is absent or "sha256": a member written as null is neither
-  defp proof(document, sizes) do
-    if not (is_map(document) and Map.get(document, "hash", "sha256") == "sha256"),
-      do: refuse("checkpoint_proof_malformed", "a proof that is not an object over the SHA-256 tree")
+  # a proof's hash is absent or "sha256" over the SHA-256 tree (a member written as null is neither), and "sha384"
+  # over the SHA-384 tree of log version 1
+  defp proof(document, sizes, tree) do
+    {length, label, _kind} = @trees[tree]
+
+    if not (is_map(document) and Map.get(document, "hash", "sha256") == Atom.to_string(tree)),
+      do: refuse("checkpoint_proof_malformed", "a proof that is not an object over the #{label} tree")
 
     for {name, value} <- sizes do
       found = Map.get(document, name)
@@ -424,14 +508,14 @@ defmodule LogCheckpoint do
     hashes = Map.get(document, "proof")
     out = if is_list(hashes), do: Enum.map(hashes, &b64/1), else: nil
 
-    if out == nil or Enum.any?(out, &(not (is_binary(&1) and byte_size(&1) == 32))),
-      do: refuse("checkpoint_proof_malformed", "the proof is not a list of base64 SHA-256 hashes")
+    if out == nil or Enum.any?(out, &(not (is_binary(&1) and byte_size(&1) == length))),
+      do: refuse("checkpoint_proof_malformed", "the proof is not a list of base64 #{label} hashes")
 
     out
   end
 
-  # RFC 9162 section 2.1.3.2
-  def verify_inclusion(leaf_hash, index, size, proof, root) do
+  # RFC 9162 section 2.1.3.2, over `tree`
+  def verify_inclusion(leaf_hash, index, size, proof, root, tree \\ :sha256) do
     if index < 0 or index >= size do
       false
     else
@@ -443,10 +527,10 @@ defmodule LogCheckpoint do
 
             (fn_ &&& 1) == 1 or fn_ == sn ->
               {fn2, sn2} = shift_while_even(fn_, sn)
-              {:cont, {fn2 >>> 1, sn2 >>> 1, node_hash(p, r)}}
+              {:cont, {fn2 >>> 1, sn2 >>> 1, node_hash(p, r, tree)}}
 
             true ->
-              {:cont, {fn_ >>> 1, sn >>> 1, node_hash(r, p)}}
+              {:cont, {fn_ >>> 1, sn >>> 1, node_hash(r, p, tree)}}
           end
         end)
 
@@ -457,8 +541,8 @@ defmodule LogCheckpoint do
   defp shift_while_even(fn_, sn) when (fn_ &&& 1) == 0 and fn_ != 0, do: shift_while_even(fn_ >>> 1, sn >>> 1)
   defp shift_while_even(fn_, sn), do: {fn_, sn}
 
-  # RFC 9162 section 2.1.4.2, for 0 < first < second
-  def verify_consistency(first, second, proof, first_root, second_root) do
+  # RFC 9162 section 2.1.4.2, for 0 < first < second, over `tree`
+  def verify_consistency(first, second, proof, first_root, second_root, tree \\ :sha256) do
     if not (first > 0 and first < second and proof != []) do
       false
     else
@@ -474,10 +558,10 @@ defmodule LogCheckpoint do
 
             (fn_ &&& 1) == 1 or fn_ == sn ->
               {fn2, sn2} = shift_while_even(fn_, sn)
-              {:cont, {fn2 >>> 1, sn2 >>> 1, node_hash(c, fr), node_hash(c, sr)}}
+              {:cont, {fn2 >>> 1, sn2 >>> 1, node_hash(c, fr, tree), node_hash(c, sr, tree)}}
 
             true ->
-              {:cont, {fn_ >>> 1, sn >>> 1, fr, node_hash(sr, c)}}
+              {:cont, {fn_ >>> 1, sn >>> 1, fr, node_hash(sr, c, tree)}}
           end
         end)
 
@@ -524,8 +608,9 @@ defmodule LogCheckpoint do
 
     root = b64(root_text)
 
-    if not (Regex.match?(@decimal, size) and String.to_integer(size) >= 1 and is_binary(root) and byte_size(root) == 32),
-      do: usage("a held size is a decimal of at least 1, and a held root a base64 SHA-256 hash")
+    if not (Regex.match?(@decimal, size) and String.to_integer(size) >= 1 and is_binary(root) and
+              byte_size(root) in [32, 48]),
+       do: usage("a held size is a decimal of at least 1, and a held root a base64 SHA-256 or SHA-384 hash")
 
     {String.to_integer(size), root, origin}
   catch
@@ -589,21 +674,39 @@ defmodule LogCheckpoint do
     end
   end
 
-  @doc "The checks: {:ok, lines, note} or {:refused, code, message} or {:usage, message}."
+  @doc """
+  The checks: {:ok, lines, note} or {:refused, code, message} or {:usage, message}, or {:mldsa87_unavailable}
+  when a line or a key change of log version 1 is to be checked and this runtime's crypto has no ML-DSA-87.
+  """
   def check(receipt, i, decode) do
     policy = policy(i.policy)
     note = note(i.checkpoint)
+    tree = note.tree
+    {root_length, label, log_kind} = @trees[tree]
+
+    case i.held do
+      {_size, root, _origin} when byte_size(root) != root_length ->
+        usage(
+          "the held root is not a #{label} root, the root of the checkpoint's tree (log version #{if tree == :sha256, do: 0, else: 1})"
+        )
+
+      _ ->
+        :ok
+    end
+
+    # the log keys of the checkpoint's log version (the policy's keys of the other version sign another text)
+    version_logs = Enum.filter(policy.logs, &(&1.kind == log_kind))
 
     {logs, transition_lines, point} =
       case i.transition do
         {:given, record} ->
-          {old, new} = transition(record, note.origin, policy.logs, decode)
+          {old, new} = transition(record, note.origin, version_logs, decode)
 
-          {Enum.map(policy.logs, &if(&1 == old, do: new, else: &1)),
+          {Enum.map(version_logs, &if(&1 == old, do: new, else: &1)),
            ["key transition at size #{new.size}: the log key #{hex(old.id)} endorsed the key #{hex(new.id)}"], new}
 
         :not_given ->
-          {policy.logs, [], nil}
+          {version_logs, [], nil}
       end
 
     cosigners = cosigned(policy, note, logs)
@@ -614,7 +717,8 @@ defmodule LogCheckpoint do
         else: Enum.map_join(cosigners, ", ", &"#{&1.name} (key #{hex(&1.id)})")
 
     lines =
-      ["origin #{note.origin}, size #{note.size}, root sha256 #{Base.encode64(note.root)}"] ++
+      ["origin #{note.origin}, size #{note.size}, root #{tree} #{Base.encode64(note.root)}" <>
+         if(tree == :sha256, do: "", else: " (log version 1)")] ++
         transition_lines ++
         Enum.map(logs, &"signed by the log key #{&1.name}+#{hex(&1.id)}") ++
         ["witness quorum #{policy.quorum} met; cosigned by #{witnesses}"]
@@ -622,8 +726,8 @@ defmodule LogCheckpoint do
     document = i.inclusion
     index = if is_map(document), do: Map.get(document, "leaf_index")
     if not is_integer(index), do: refuse("checkpoint_proof_malformed", "the inclusion proof has no integer leaf_index")
-    path = proof(document, [{"tree_size", note.size}])
-    leaf_hash = h(<<0>> <> leaf(receipt))
+    path = proof(document, [{"tree_size", note.size}], tree)
+    leaf_hash = h(<<0>> <> leaf(receipt), tree)
     # leaf_hash, where the member is written (null included), must be this receipt's leaf hash
     case Map.fetch(document, "leaf_hash") do
       {:ok, stated} ->
@@ -634,10 +738,10 @@ defmodule LogCheckpoint do
         :ok
     end
 
-    if not verify_inclusion(leaf_hash, index, note.size, path, note.root),
+    if not verify_inclusion(leaf_hash, index, note.size, path, note.root, tree),
       do: refuse("checkpoint_inclusion_invalid", "the receipt is not leaf #{index} of the tree of size #{note.size}")
 
-    lines = lines ++ ["the receipt is leaf #{index} of #{note.size} (RFC 9162 inclusion proof, SHA-256)"]
+    lines = lines ++ ["the receipt is leaf #{index} of #{note.size} (RFC 9162 inclusion proof, #{label})"]
 
     {held, point_lines} = after_transition(point, note, i.held, i.held_transition)
     lines = lines ++ point_lines
@@ -670,9 +774,9 @@ defmodule LogCheckpoint do
                 refuse("checkpoint_consistency_unproven", "the checkpoint is larger than the held size #{m} and no consistency proof is given")
             end
 
-          path = proof(document, [{"old", m}, {"new", note.size}])
+          path = proof(document, [{"old", m}, {"new", note.size}], tree)
 
-          if not verify_consistency(m, note.size, path, root, note.root),
+          if not verify_consistency(m, note.size, path, root, note.root, tree),
             do: refuse("checkpoint_consistency_invalid", "the tree of size #{note.size} does not extend the held tree of size #{m}")
 
           "not older than the held size #{m}: consistent with it (RFC 9162 consistency proof)"
@@ -683,6 +787,7 @@ defmodule LogCheckpoint do
   catch
     {:refused, code, message} -> {:refused, code, message}
     {:usage, message} -> {:usage, message}
+    {:mldsa87_unavailable} -> {:mldsa87_unavailable}
   end
 
   # the new key signs only checkpoints at or after the point the old key endorsed it at, and at that point the endorsed
@@ -717,9 +822,9 @@ defmodule LogCheckpoint do
               )
           end
 
-        path = proof(document, [{"old", m}, {"new", point.size}])
+        path = proof(document, [{"old", m}, {"new", point.size}], note.tree)
 
-        if not verify_consistency(m, point.size, path, root, point.root),
+        if not verify_consistency(m, point.size, path, root, point.root, note.tree),
           do:
             refuse(
               "checkpoint_consistency_invalid",

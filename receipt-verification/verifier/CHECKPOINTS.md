@@ -130,14 +130,57 @@ when it does not verify): the old key's endorsement of that point does not show 
 transition point: `--consistency-proof` must start at the record's previous size and root. If the tree size you hold is
 that point, the record's previous root must be your root (else `checkpoint_split_view_at_held_size`).
 
+## Log version 1
+
+The log of the evaluation environment also keeps its tree over SHA-384, over the same leaves, and from its first
+checkpoint of version 1 it signs a text of version 1 with one ML-DSA-87 key (`GET /v1/log/checkpoint`, its
+`note_v1`): three lines, the origin, the tree size and the base64 SHA-384 root, and one signature line whose key type
+is the 42 bytes `0xff || "requisition.lab.log.checkpoint.v1/mldsa87"` and whose signature is ML-DSA-87 (FIPS 204, the
+empty context) over the text. A checkpoint of the evaluation environment whose root line is the base64 of 48 bytes is
+read as one of version 1 (the record format specification, section 8.6):
+
+- your policy names the log's key of version 1 as `log <name>+<key hash>+<base64 of the type and the 2,592-byte
+  key>`, beside or instead of an Ed25519 one; the log keys whose line the checkpoint must carry are your keys of the
+  checkpoint's version (a policy with no key of that version: `checkpoint_no_trusted_signature`); so, in the
+  evaluation environment, a policy that names both the log's Ed25519 key and its key of version 1 passes a checkpoint
+  of version 0 that the Ed25519 key alone signed, and to have the ML-DSA-87 line decide you name the log's key of
+  version 1 alone (a checkpoint of version 0 is then refused `checkpoint_no_trusted_signature`);
+- no witness of the evaluation environment cosigns a text of version 1, so the policy asks for none (`quorum none`),
+  or its quorum is not met;
+- the inclusion and consistency proofs are those of the SHA-384 tree (`"hash": "sha384"`, 48-byte hashes; another
+  hash is `checkpoint_proof_malformed`), and the tree you hold is given by its SHA-384 root (a SHA-256 root held for
+  a checkpoint of version 1, or a SHA-384 one for a checkpoint of version 0, is a usage error, exit 2);
+- a text of version 1 with more than three lines is `checkpoint_note_malformed`.
+
+**A key change of version 1** is not a record: the log of the evaluation environment serves it as the object
+`transition_v1` with the new key's first checkpoint, and every one it made, oldest first, as `transitions_v1` with
+every checkpoint after it. Give it to
+`--key-transition`. In the evaluation environment it has exactly eight members, `type` (`requisition.lab.log.key_transition.v1`), `origin`,
+`previous_checkpoint_size`, `previous_checkpoint_root_sha384`, `previous_public_key`, `new_public_key`, `endorsement`
+and `confirmation`, two different keys of 2,592 bytes, and two ML-DSA-87 signatures over `0x00 ||
+"requisition.lab.log.key_transition.v1\n" || origin "\n" || previous size "\n" || base64 previous SHA-384 root "\n"
+|| hex SHA-384 of the previous key "\n" || hex SHA-384 of the new key "\n"`: the endorsement by the old key, which
+must be a log key of version 1 your policy names, and the confirmation by the new key. Neither key alone makes a
+change (`checkpoint_transition_unendorsed`). The new key then stands in for the old one with the bounds of a key change
+above, over the SHA-384 tree. In the evaluation environment, a key change of version 1 given with a checkpoint of
+version 0, or a key-transition record of version 0 with a checkpoint of version 1, is refused
+`checkpoint_transition_unendorsed`: its old key is not a key of the checkpoint's version your policy names, even when
+the policy names it as a key of the other version.
+
+For a checkpoint of the evaluation environment, `verify_receipt.py` checks ML-DSA-87 with the file it vendors.
+`verify_receipt.exs` checks it with its runtime's crypto when that has it (OTP 28 on OpenSSL 3.5 or later); on a
+runtime without it a checkpoint of version 1 of the evaluation environment is not judged: exit 2,
+`mldsa87_unavailable_in_runtime`.
+
 ## Refusals
 
 Every refusal exits 5 (TRUST NOT ESTABLISHED). The record's signature checked out; what is not established is the
 log's account of it. The last line names the code:
 
 - `checkpoint_note_malformed`: the checkpoint is not a signed note (not UTF-8, a control character, no blank line, 0
-  or more than 16 signature lines, a line that is not `— <name> <base64>`, two lines of one name and key, or a text
-  that is not origin, decimal size, base64 SHA-256 root).
+  or more than 16 signature lines, a line that is not `— <name> <base64>`, two lines of one name and key, a text
+  that is not origin, decimal size, base64 SHA-256 or SHA-384 root, or a text of version 1 of more than three
+  lines).
 - `checkpoint_signature_invalid`: a line of a key your policy names does not verify.
 - `checkpoint_no_trusted_signature`: no line is by a key your policy names, or a log key your policy names did not
   sign.
@@ -179,8 +222,12 @@ last `log checkpoint: all checks held: inclusion, witness quorum, not older than
 ## Not checked
 
 - In the evaluation environment, ML-DSA-44 witness cosignatures (type 0x06): refused by name, above.
-- In the evaluation environment, the log's ML-DSA-87 note line and the SHA-384 root of its four-line note: proofs
-  are checked over the SHA-256 tree, the one its witnesses cosign.
+- In the evaluation environment, the log's ML-DSA-87 note line and the SHA-384 root of its four-line note of version
+  0: proofs against that note are checked over the SHA-256 tree, the one its witnesses cosign. The SHA-384 root of
+  the evaluation environment's log is checked through its checkpoint of version 1 (above).
+- In the evaluation environment, a tree you held under version 0 (a SHA-256 root) against a checkpoint of version 1:
+  nothing proves the SHA-384 root of that size from the SHA-256 one. Take the SHA-384 root of a size you hold from the
+  evaluation environment's checkpoint of version 1 of that size.
 - A record whose own signature is ML-DSA-87 in the evaluation environment, through `bin/lab-verify` and
   `verify_offline.py`: refused by name.
 - Whether the checkpoint is the log's newest, or how old it is: cosignature times are not compared with any clock.
@@ -194,6 +241,10 @@ last `log checkpoint: all checks held: inclusion, witness quorum, not older than
   other.
 
 ## Vectors
+
+`spec/generators/checkpoint.v1/` in the Requisition repository holds 26 cases of section 8.6 (log version 1) made by
+the evaluation environment's own code: 5 that pass, 19 that are refused and 2 usage errors (the specification's
+vectors V-8-72 to V-8-92 and V-8-95 to V-8-99).
 
 `lab/checkpoint-vectors/` in the Requisition repository holds 39 cases made by the evaluation environment's own code
 (its `PROVENANCE.md` says how): 6 that pass and 33 that are refused, each with the verdict every verifier above must give. The tests run all four
